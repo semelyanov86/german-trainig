@@ -183,7 +183,7 @@ func runCall(cfg *config.Config, logger *log.Logger, input io.Reader, output io.
 		ElevenAPIKey:        cfg.ElevenAPIKey,
 		ElevenVoiceID:       cfg.ElevenVoiceID,
 		ElevenModel:         cfg.ElevenModel,
-		OpenAIAPIKey:        cfg.OpenAIAPIKey,
+		OpenAIAPIKey:        cfg.OpenAITTSAPIKey,
 		OpenAIModel:         cfg.OpenAIModel,
 		OpenAIVoice:         cfg.OpenAIVoice,
 		PiperModel:          cfg.PiperModel,
@@ -509,6 +509,10 @@ func newSummarizer(cfg *config.Config, prompt string, logger *log.Logger) *summa
 	if !cfg.SummaryEnabled {
 		return nil
 	}
+	if cfg.LLMSummaryEngine == llm.EngineOpenAI {
+		logger.Print("ERROR openai is supported for dialog only; set LLM_SUMMARY_ENGINE to the report provider")
+		return nil
+	}
 	provider := llm.New(summarySpec(cfg), logger)
 	return summary.NewWithReportPolicy(provider, prompt, cfg.NotifyWebhookURL, cfg.NotifyWebhookToken,
 		summary.Policy{Mode: cfg.SummaryMode, Prefix: cfg.SummaryPrefix, LogContent: cfg.LogUtterances}, logger)
@@ -532,6 +536,7 @@ func baseLLMSpec(cfg *config.Config) llm.Spec {
 func dialogSpec(cfg *config.Config) llm.Spec {
 	s := baseLLMSpec(cfg)
 	s.Engine = cfg.LLMDialogEngine
+	s.OpenAIAPIKey = cfg.OpenAIAPIKey
 	s.Model = cfg.LLMModel
 	s.Temperature = cfg.LLMDialogTemperature
 	s.Reasoning = cfg.LLMDialogReasoning

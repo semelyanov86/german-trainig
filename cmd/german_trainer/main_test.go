@@ -195,6 +195,33 @@ func TestDisabledReportBuildsNoSummarizer(t *testing.T) {
 	}
 }
 
+func TestOpenAIKeyIsOnlyUsedForDialog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	env := "LLM_ENGINE=codex\nLLM_DIALOG_ENGINE=openai\nLLM_DIALOG_REASONING=high\nOPENAI_API_KEY=dialog-key\nOPENAI_TTS_API_KEY=voice-key\n"
+	if err := os.WriteFile(path, []byte(env), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialog, report := dialogSpec(cfg), summarySpec(cfg)
+	if dialog.Engine != llm.EngineOpenAI || dialog.Model != "gpt-6-luna" || dialog.Reasoning != "high" || dialog.OpenAIAPIKey != "dialog-key" || cfg.OpenAITTSAPIKey != "voice-key" {
+		t.Fatal("dialog did not receive its own model settings and key")
+	}
+	if report.Engine != llm.EngineCodex || report.OpenAIAPIKey != "" {
+		t.Fatal("OpenAI dialog settings reached the report")
+	}
+	logger := log.New(io.Discard, "", 0)
+	if newSummarizer(cfg, "report", logger) == nil {
+		t.Fatal("enabling OpenAI for dialog disabled the Codex report")
+	}
+	cfg.LLMSummaryEngine = llm.EngineOpenAI
+	if newSummarizer(cfg, "report", logger) != nil {
+		t.Fatal("report constructed with the dialog-only provider")
+	}
+}
+
 func TestLLMSpecsKeepSharedSettingsAndTaskOverrides(t *testing.T) {
 	cfg := &config.Config{
 		LLMDialogEngine: "openrouter", LLMSummaryEngine: "polza",

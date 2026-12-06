@@ -7,7 +7,7 @@ deployment are managed by Ansible.
 Asterisk AGI application for practicing spoken German through phone calls.
 
 ```
-User calls → Asterisk AGI → STT (Groq/polza/openrouter) → LLM (polza/openrouter/Claude CLI/Codex CLI) → TTS (own Higgs server/polza/openrouter/OpenAI/ElevenLabs/Piper/Yandex) → audio back to user
+User calls → Asterisk AGI → STT (Groq/polza/openrouter) → LLM (OpenAI/polza/openrouter/Claude CLI/Codex CLI) → TTS (own Higgs server/polza/openrouter/OpenAI/ElevenLabs/Piper/Yandex) → audio back to user
 ```
 
 ## Prerequisites
@@ -53,6 +53,7 @@ internal/
   llm/
     llm.go                    — LLM interface, Spec and factory
     openai_compat.go          — shared OpenAI-compatible chat client
+    openai.go                 — dialog via the OpenAI API
     polza.go                  — LLM via polza.ai
     openrouter.go             — LLM via openrouter.ai
     claude.go                 — LLM via Claude CLI
@@ -304,9 +305,28 @@ Edit `LLM_ENGINE` in `/etc/german-trainer/.env`:
 | `openrouter` | openrouter.ai | OpenAI-compatible chat. Same model keys, key `OPENROUTER_API_KEY`. Default `mistralai/mistral-medium-3-5` |
 | `claude` | Claude Code CLI | Runs the local CLI as a subprocess. Uses `CLAUDE_MODEL` and **ignores** `LLM_MODEL` / `LLM_SUMMARY_MODEL` |
 | `codex` | Codex CLI | Uses `LLM_MODEL` / `LLM_SUMMARY_MODEL` (default `gpt-6-luna`) and each task's `REASONING` |
+| `openai` | OpenAI Chat Completions | Dialog only. Set `LLM_DIALOG_ENGINE=openai` and supply `OPENAI_API_KEY`; default model `gpt-6-luna`. |
 
 The dialog and the post-call report pick their engine independently:
 `LLM_DIALOG_ENGINE` and `LLM_SUMMARY_ENGINE` override `LLM_ENGINE` when set.
+
+To use OpenAI credits for the live conversation, create a project key on the
+[OpenAI API keys page](https://platform.openai.com/api-keys). In production,
+edit the existing `vault_german_trainer_env` mapping in the infrastructure
+repository's `ansible/inventory/group_vars/all/vault.yml` with `ansible-vault edit`.
+Set these entries, keeping the existing baseline and report settings:
+
+```yaml
+  OPENAI_API_KEY: "<your OpenAI project key>"
+  LLM_DIALOG_ENGINE: "openai"
+  LLM_MODEL: "gpt-6-luna"
+  LLM_DIALOG_REASONING: "high"
+  LLM_DIALOG_TEMPERATURE: ""
+```
+
+Deploy the updated application and vault together with the `german_trainer`
+Ansible role. It renders these entries into `/etc/german-trainer/.env`.
+`OPENAI_TTS_API_KEY` is a separate setting for speech synthesis.
 
 To use GPT-6 Luna for both conversation and reports:
 

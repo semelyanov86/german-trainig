@@ -29,6 +29,7 @@ type Provider interface {
 const (
 	EnginePolza      = "polza"
 	EngineOpenRouter = "openrouter"
+	EngineOpenAI     = "openai"
 	EngineClaude     = "claude"
 	EngineCodex      = "codex"
 )
@@ -72,8 +73,8 @@ func (r RetryPolicy) withDefaults() RetryPolicy {
 // Optional fields (Temperature, Reasoning, MaxTokens) are sent to the backend
 // only when set, so the same code works for both reasoning and plain models.
 type Spec struct {
-	Engine      string // EnginePolza (default), EngineOpenRouter, EngineClaude or EngineCodex
-	Model       string // provider-specific model id (used by polza, openrouter and codex)
+	Engine      string // defaults to EnginePolza
+	Model       string // provider-specific model id for HTTP providers and Codex
 	ClaudeModel string // model id passed to the Claude CLI (used by claude)
 	Temperature string // optional; sent only if a valid float (some models reject it)
 	Reasoning   string // optional reasoning effort: minimal|low|medium|high
@@ -94,6 +95,7 @@ type Spec struct {
 	// Shared backend settings.
 	PolzaAPIKey      string
 	OpenRouterAPIKey string
+	OpenAIAPIKey     string
 	ClaudeBin        string
 	CodexBin         string
 	CodexRunner      string
@@ -114,6 +116,8 @@ func New(s Spec, logger *log.Logger) Provider {
 		return newCodex(s, logger)
 	case EngineOpenRouter:
 		return newOpenRouter(s, logger)
+	case EngineOpenAI:
+		return newOpenAI(s, logger)
 	default:
 		return newPolza(s, logger)
 	}

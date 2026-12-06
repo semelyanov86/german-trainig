@@ -39,7 +39,8 @@ type Config struct {
 	ElevenAPIKey        string
 	ElevenVoiceID       string
 	ElevenModel         string
-	OpenAIAPIKey        string
+	OpenAITTSAPIKey     string
+	OpenAIAPIKey        string // direct dialog API
 	OpenAIModel         string
 	OpenAIVoice         string
 	TTSEngine           string
@@ -104,7 +105,7 @@ type Config struct {
 	// baseline; LLM_DIALOG_ENGINE / LLM_SUMMARY_ENGINE override it per task, so
 	// the dialog can run on one provider and the post-call report on another.
 	LLMEngine             string // "polza" (default), "openrouter", "claude" or "codex"
-	LLMDialogEngine       string // optional override for the dialog
+	LLMDialogEngine       string // optional override for the dialog, also supports "openai"
 	LLMSummaryEngine      string // optional override for the summary
 	LLMModel              string // dialog model id
 	LLMSummaryModel       string // post-call summary model id
@@ -160,7 +161,7 @@ var defaultOpenRouterFallbacks = []string{
 // defaultModel picks the built-in model id for an engine. The claude backend
 // ignores it (it runs CLAUDE_MODEL); Codex uses the per-task model ids.
 func defaultModel(engine, polzaModel string) string {
-	if engine == "codex" {
+	if engine == "codex" || engine == "openai" {
 		return "gpt-6-luna"
 	}
 	if engine == "openrouter" {
@@ -345,6 +346,8 @@ func applyFile(cfg *Config, path string) error {
 		case "ELEVENLABS_MODEL":
 			cfg.ElevenModel = val
 		case "OPENAI_TTS_API_KEY":
+			cfg.OpenAITTSAPIKey = val
+		case "OPENAI_API_KEY":
 			cfg.OpenAIAPIKey = val
 		case "OPENAI_TTS_MODEL":
 			cfg.OpenAIModel = val

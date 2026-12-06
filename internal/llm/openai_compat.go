@@ -13,12 +13,12 @@ import (
 	"time"
 )
 
-// chatBackend describes one OpenAI-compatible chat provider. polza.ai and
-// openrouter.ai speak the same dialect, so they differ only in these fields.
+// chatBackend describes a Chat Completions provider and its wire format.
 type chatBackend struct {
 	name         string // label used in log lines
 	endpoint     string // full chat completions URL
 	apiKey       string
+	nativeOpenAI bool // OpenAI's own reasoning and token-limit fields
 	includeUsage bool // ask the API to report cost (OpenRouter needs the opt-in)
 	// supportsModelFallback marks a backend that understands the "models" array
 	// (OpenRouter): the request carries a list of model ids and the router moves
@@ -107,6 +107,9 @@ func (e *apiError) invalidModelID() (string, bool) {
 }
 
 func (p *openAIChatProvider) Complete(system string, messages []Message) (string, error) {
+	if p.backend.nativeOpenAI && p.backend.apiKey == "" {
+		return "", errors.New("OpenAI chat: OPENAI_API_KEY is not set")
+	}
 	start := time.Now()
 	msgs := p.buildMessages(system, messages)
 
@@ -239,17 +242,25 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 		// "model" alongside "models" is accepted (verified on the live API).
 		body["models"] = append([]string{p.model}, p.fallbackModels...)
 	}
-	if p.maxTokens > 0 {
-		body["max_tokens"] = p.maxTokens
+	if p.backend.nativeOpenAI {
+		if p.maxTokens > 0 {
+			body["max_completion_tokens"] = p.maxTokens
+		}
+		if p.reasoning != "" {
+			body["reasoning_effort"] = p.reasoning
+		}
+	} else {
+		if p.maxTokens > 0 {
+			body["max_tokens"] = p.maxTokens
+		}
+		if p.reasoning != "" {
+			body["reasoning"] = map[string]string{"effort": p.reasoning}
+		}
 	}
 	if p.temperature != "" {
 		if t, err := strconv.ParseFloat(p.temperature, 64); err == nil {
 			body["temperature"] = t
 		}
-	}
-	if p.reasoning != "" {
-		// OpenRouter-style reasoning control; supported by reasoning models.
-		body["reasoning"] = map[string]string{"effort": p.reasoning}
 	}
 	if p.backend.includeUsage {
 		body["usage"] = map[string]bool{"include": true}
@@ -280,10 +291,15 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 		return "", "", usage, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != 200 {
+		detail := string(respBody)
+		if p.backend.nativeOpenAI {
+			// OpenAI authentication errors may echo part of the submitted key.
+			detail = http.StatusText(resp.StatusCode)
+		}
 		return "", "", usage, &apiError{
 			backend:    p.backend.name,
 			status:     resp.StatusCode,
-			body:       string(respBody),
+			body:       detail,
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
@@ -330,7 +346,7 @@ func (p *openAIChatProvider) logResult(usedModel string, u chatUsage, took time.
 	switch {
 	case usedModel == "":
 		label = p.model
-	case usedModel != p.model:
+	case usedModel != p.model && p.backend.supportsModelFallback:
 		label = fmt.Sprintf("%s, fallback for %s", usedModel, p.model)
 	}
 	p.logger.Printf("%s LLM (%s) took %v, tokens=%d cost=%s",
