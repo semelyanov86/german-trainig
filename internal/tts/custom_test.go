@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -52,7 +53,6 @@ type higgsServer struct {
 	mu       sync.Mutex
 	events   []string
 	speeches int
-	sessions map[string]bool
 	putCode  int
 	reply    func(n int, w http.ResponseWriter)
 }
@@ -69,7 +69,7 @@ func (h *higgsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.mu.Unlock()
 		if h.putCode != 0 {
 			w.WriteHeader(h.putCode)
-			io.WriteString(w, `{"error":{"code":"no_capacity","message":"full","retryable":true}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"no_capacity","message":"full","retryable":true}}`)
 			return
 		}
 		w.WriteHeader(201)
@@ -83,7 +83,7 @@ func (h *higgsServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.speeches++
 		n := h.speeches
 		var body map[string]string
-		json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		h.events = append(h.events, fmt.Sprintf("POST session=%s id=%s voice=%s lang=%s text=%s",
 			r.Header.Get("X-TTS-Session"), r.Header.Get("X-Request-Id"), body["voice"], body["language"], body["text"]))
 		h.mu.Unlock()
@@ -102,16 +102,32 @@ func (h *higgsServer) log() []string {
 
 func wholeReply(samples []int16) func(int, http.ResponseWriter) {
 	return func(_ int, w http.ResponseWriter) {
-		io.WriteString(w, startLine)
+		_, _ = io.WriteString(w, startLine)
 		for i := 0; i < len(samples); i += 12000 {
 			j := i + 12000
 			if j > len(samples) {
 				j = len(samples)
 			}
-			io.WriteString(w, audioLine(samples[i:j]))
+			_, _ = io.WriteString(w, audioLine(samples[i:j]))
 		}
-		io.WriteString(w, endLine(true, "eos", len(samples)))
+		_, _ = io.WriteString(w, endLine(true, "eos", len(samples)))
 	}
+}
+
+// newGate returns a channel a handler blocks on and the function that opens
+// it, at most once. serveGated opens it before the server shuts down: a
+// handler left blocked by a failing test would otherwise hang Close forever.
+func newGate() (chan struct{}, func()) {
+	ch := make(chan struct{})
+	var once sync.Once
+	return ch, func() { once.Do(func() { close(ch) }) }
+}
+
+func serveGated(t *testing.T, h http.Handler, open func()) *httptest.Server {
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	t.Cleanup(open) // cleanups run last-in first-out: the gate opens first
+	return srv
 }
 
 var higgsTagPattern = regexp.MustCompile(`<\|[a-z_]+:[a-z_]+\|>`)
@@ -151,10 +167,11 @@ func TestCustomCallHoldsOnePlaceAndStreamsWholeReplies(t *testing.T) {
 	defer srv.Close()
 
 	v, dialect := Open("custom", customConfig(t, srv.URL), log.New(io.Discard, "", 0))
+	t.Cleanup(v.Close) // also after a failed assertion: the keepalive must stop
 	if dialect.Name != "higgs" || !strings.Contains(dialect.Guide, "<|emotion:amusement|>") {
 		t.Fatalf("dialect %q", dialect.Name)
 	}
-	a, err := v.Speak("<|emotion:amusement|>Ach komm. [laugh] <|prosody:long_pause|>Wirklich?")
+	a, err := v.Speak(context.Background(), "<|emotion:amusement|>Ach komm. [laugh] <|prosody:long_pause|>Wirklich?")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,21 +195,20 @@ func TestCustomCallHoldsOnePlaceAndStreamsWholeReplies(t *testing.T) {
 
 func TestCustomPlaybackStartsBeforeTheReplyIsGenerated(t *testing.T) {
 	audio := tone(3, 440)
-	release := make(chan struct{})
+	release, open := newGate()
 	h := &higgsServer{t: t, reply: func(_ int, w http.ResponseWriter) {
-		io.WriteString(w, startLine)
-		io.WriteString(w, audioLine(audio[:30000])) // 1.25s
+		_, _ = io.WriteString(w, startLine)
+		_, _ = io.WriteString(w, audioLine(audio[:30000])) // 1.25s
 		w.(http.Flusher).Flush()
 		<-release
-		io.WriteString(w, audioLine(audio[30000:]))
-		io.WriteString(w, endLine(true, "eos", len(audio)))
+		_, _ = io.WriteString(w, audioLine(audio[30000:]))
+		_, _ = io.WriteString(w, endLine(true, "eos", len(audio)))
 	}}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
+	srv := serveGated(t, h, open)
 	v, _ := Open("custom", customConfig(t, srv.URL), log.New(io.Discard, "", 0))
 	defer v.Close()
 
-	a, err := v.Speak("Hallo.")
+	a, err := v.Speak(context.Background(), "Hallo.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +216,7 @@ func TestCustomPlaybackStartsBeforeTheReplyIsGenerated(t *testing.T) {
 	if err != nil || first == "" {
 		t.Fatalf("first piece: %q %v", first, err)
 	}
-	close(release)
+	open()
 	_, samples := readAll(t, a)
 	info, _ := os.Stat(first)
 	if total := samples + int(info.Size())/2; total != len(audio)/3 {
@@ -213,9 +229,9 @@ func TestCustomRequestsABrokenReplyAgainOnce(t *testing.T) {
 	h := &higgsServer{t: t}
 	h.reply = func(n int, w http.ResponseWriter) {
 		if n == 1 {
-			io.WriteString(w, startLine)
-			io.WriteString(w, audioLine(audio[:6000]))
-			io.WriteString(w, endLine(false, "engine_stall", 6000))
+			_, _ = io.WriteString(w, startLine)
+			_, _ = io.WriteString(w, audioLine(audio[:6000]))
+			_, _ = io.WriteString(w, endLine(false, "engine_stall", 6000))
 			return
 		}
 		wholeReply(audio)(n, w)
@@ -224,7 +240,7 @@ func TestCustomRequestsABrokenReplyAgainOnce(t *testing.T) {
 	defer srv.Close()
 	v, _ := Open("custom", customConfig(t, srv.URL), log.New(io.Discard, "", 0))
 	defer v.Close()
-	a, err := v.Speak("Hallo.")
+	a, err := v.Speak(context.Background(), "Hallo.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +269,7 @@ func (l *syncLog) String() string {
 
 type fakeSpeaker struct{ calls int }
 
-func (f *fakeSpeaker) speak(string) (Audio, error) {
+func (f *fakeSpeaker) speak(context.Context, string) (Audio, error) {
 	f.calls++
 	return &fileAudio{path: "fallback.wav"}, nil
 }
@@ -271,7 +287,7 @@ func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
 	}{
 		{"model broke the reply off twice", func(n int, w http.ResponseWriter) {
 			if n <= 2 {
-				io.WriteString(w, startLine+audioLine(audio[:3000])+endLine(false, "too_short", 3000))
+				_, _ = io.WriteString(w, startLine+audioLine(audio[:3000])+endLine(false, "too_short", 3000))
 				return
 			}
 			wholeReply(audio)(n, w)
@@ -279,24 +295,24 @@ func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
 		{"rejected tag", func(n int, w http.ResponseWriter) {
 			if n == 1 {
 				w.WriteHeader(400)
-				io.WriteString(w, `{"error":{"code":"unsupported_tag","message":"<|x|> Hallo"}}`)
+				_, _ = io.WriteString(w, `{"error":{"code":"unsupported_tag","message":"<|x|> Hallo"}}`)
 				return
 			}
 			wholeReply(audio)(n, w)
 		}, 2, false},
 		{"engine down", func(n int, w http.ResponseWriter) {
 			w.WriteHeader(503)
-			io.WriteString(w, `{"error":{"code":"engine_unavailable"}}`)
+			_, _ = io.WriteString(w, `{"error":{"code":"engine_unavailable"}}`)
 		}, 1, true},
 		{"nginx page", func(n int, w http.ResponseWriter) {
 			w.WriteHeader(502)
-			io.WriteString(w, "<html>Bad Gateway</html>")
+			_, _ = io.WriteString(w, "<html>Bad Gateway</html>")
 		}, 1, true},
 		{"samples missing", func(n int, w http.ResponseWriter) {
-			io.WriteString(w, startLine+audioLine(short)+endLine(true, "eos", len(short)+10))
+			_, _ = io.WriteString(w, startLine+audioLine(short)+endLine(true, "eos", len(short)+10))
 		}, 2, true},
 		{"no end line", func(n int, w http.ResponseWriter) {
-			io.WriteString(w, startLine+audioLine(short))
+			_, _ = io.WriteString(w, startLine+audioLine(short))
 		}, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,7 +326,7 @@ func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
 			v := &Voice{primary: &customSpeaker{client: client, dialect: higgsDialect(), logger: logger},
 				fallback: backup, primaryName: "custom", backupName: "openrouter", logger: logger}
 			for i := 0; i < 2; i++ {
-				a, err := v.Speak("Hallo.")
+				a, err := v.Speak(context.Background(), "Hallo.")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -378,7 +394,7 @@ func TestStopCancelsAStreamingReply(t *testing.T) {
 	finished := make(chan struct{})
 	h := &higgsServer{t: t, reply: func(_ int, w http.ResponseWriter) {
 		defer close(finished)
-		io.WriteString(w, startLine+audioLine(audio))
+		_, _ = io.WriteString(w, startLine+audioLine(audio))
 		w.(http.Flusher).Flush()
 		select {
 		case <-time.After(5 * time.Second):
@@ -390,7 +406,7 @@ func TestStopCancelsAStreamingReply(t *testing.T) {
 	defer srv.Close()
 	v, _ := Open("custom", customConfig(t, srv.URL), log.New(io.Discard, "", 0))
 	defer v.Close()
-	a, err := v.Speak("Hallo.")
+	a, err := v.Speak(context.Background(), "Hallo.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,18 +495,17 @@ func TestQuietCutLandsInThePause(t *testing.T) {
 
 func TestCustomReplyBrokenMidPlaybackEndsWithAnError(t *testing.T) {
 	audio := tone(2, 440)
-	release := make(chan struct{})
+	release, open := newGate()
 	h := &higgsServer{t: t, reply: func(_ int, w http.ResponseWriter) {
-		io.WriteString(w, startLine+audioLine(audio))
+		_, _ = io.WriteString(w, startLine+audioLine(audio))
 		w.(http.Flusher).Flush()
 		<-release
-		io.WriteString(w, endLine(false, "engine_error", len(audio)))
+		_, _ = io.WriteString(w, endLine(false, "engine_error", len(audio)))
 	}}
-	srv := httptest.NewServer(h)
-	defer srv.Close()
+	srv := serveGated(t, h, open)
 	v, _ := Open("custom", customConfig(t, srv.URL), log.New(io.Discard, "", 0))
 	defer v.Close()
-	a, err := v.Speak("Hallo.")
+	a, err := v.Speak(context.Background(), "Hallo.")
 	if err != nil {
 		t.Fatalf("playback should start before the end line: %v", err)
 	}
@@ -498,7 +513,7 @@ func TestCustomReplyBrokenMidPlaybackEndsWithAnError(t *testing.T) {
 	pieces := 0
 	for {
 		if pieces == 1 {
-			close(release)
+			open()
 		}
 		path, err := a.Next()
 		if path == "" {
@@ -524,7 +539,7 @@ func TestTwoRepliesBrokenDuringPlaybackMoveTheCallToTheFallback(t *testing.T) {
 			v := &Voice{primary: &brokenSpeaker{reason: tc.reason}, fallback: backup,
 				primaryName: "custom", backupName: "openrouter", logger: logger}
 			for i := 0; i < 2; i++ {
-				a, err := v.Speak("Hallo.")
+				a, err := v.Speak(context.Background(), "Hallo.")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -537,7 +552,7 @@ func TestTwoRepliesBrokenDuringPlaybackMoveTheCallToTheFallback(t *testing.T) {
 			if backup.calls != 0 {
 				t.Fatal("first repeat left the primary voice")
 			}
-			if _, err := v.Speak("Hallo."); err != nil || backup.calls != 1 || v.onFallback != tc.switched {
+			if _, err := v.Speak(context.Background(), "Hallo."); err != nil || backup.calls != 1 || v.onFallback != tc.switched {
 				t.Fatalf("third attempt: err=%v backup=%d switched=%v\n%s", err, backup.calls, v.onFallback, out.String())
 			}
 		})
@@ -547,7 +562,7 @@ func TestTwoRepliesBrokenDuringPlaybackMoveTheCallToTheFallback(t *testing.T) {
 // brokenSpeaker hands out one piece and then reports the reply broken.
 type brokenSpeaker struct{ reason string }
 
-func (b *brokenSpeaker) speak(string) (Audio, error) {
+func (b *brokenSpeaker) speak(context.Context, string) (Audio, error) {
 	return &brokenAudio{err: &customError{code: b.reason, phrase: phraseReasons[b.reason], broke: true}}, nil
 }
 

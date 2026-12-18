@@ -7,7 +7,7 @@ deployment are managed by Ansible.
 Asterisk AGI application for practicing spoken German through phone calls.
 
 ```
-User calls → Asterisk AGI → STT (Groq/polza/openrouter) → LLM (OpenAI/polza/openrouter/Claude CLI/Codex CLI) → TTS (own Higgs server/polza/openrouter/OpenAI/ElevenLabs/Piper/Yandex) → audio back to user
+User calls → Asterisk AGI → STT (self-hosted whisper/Groq/polza/openrouter, per STT_ENGINE) → LLM (OpenAI/polza/openrouter/Claude CLI/Codex CLI) → TTS (own Higgs server/polza/openrouter/OpenAI/ElevenLabs/Piper/Yandex) → audio back to user
 ```
 
 ## Prerequisites
@@ -30,10 +30,15 @@ the existing German tutor behavior.
 ## Project structure
 
 ```
-cmd/german_trainer/main.go    — entrypoint, conversation loop
+cmd/german_trainer/main.go    — entrypoint: config check, dependencies, signals
+cmd/german_trainer/conversation.go — the call: turns, playback outcomes, report
+cmd/send_recording/main.go    — posts a finished call recording to the webhook
 internal/
-  config/config.go            — .env loader
+  config/config.go            — .env loader (strict values)
   agi/channel.go              — Asterisk AGI protocol
+  httpx/httpx.go              — shared HTTP rules: no redirects, bounded reads
+  proc/proc.go                — helper programs under the call's context
+  diaglog/writer.go           — allow-list log filter for private profiles
   stt/
     stt.go                    — STT interface and factory
     groq.go                   — Speech-to-Text via Groq Whisper API
@@ -58,10 +63,10 @@ internal/
     openrouter.go             — LLM via openrouter.ai
     claude.go                 — LLM via Claude CLI
     codex.go                  — LLM via Codex CLI (GPT-6 Luna)
-  session/session.go          — call session, history, cleanup
+  session/session.go          — call session: private directory, history, cleanup
   skill/skill.go              — skill file frontmatter parser
-deploy/agi_wrapper.c          — setuid wrapper for Asterisk
-asterisk/extensions_german.conf — dialplan fragment
+deploy/german_trainer_agi     — AGI wrapper (no setuid; drops Asterisk's RT priority)
+asterisk/extensions_german.conf — example dialplan for a manual install
 skill.md                      — German tutor personality prompt
 ```
 
@@ -72,10 +77,11 @@ skill.md                      — German tutor personality prompt
 ```bash
 git clone <repo-url> /root/german-trainer
 cd /root/german-trainer
-cp .env.example /etc/german-trainer/.env
+task install   # creates /etc/german-trainer/.env from .env.example (root:asterisk 0640)
 ```
 
-Edit `/etc/german-trainer/.env` with your API keys:
+`task install` never overwrites an existing `.env`. Edit
+`/etc/german-trainer/.env` with your API keys:
 
 ```
 GROQ_API_KEY=gsk_your_key_here
@@ -87,47 +93,86 @@ OPENAI_TTS_MODEL=tts-1
 OPENAI_TTS_VOICE=nova
 TTS_ENGINE=openai
 CLAUDE_MODEL=sonnet
-PIPER_MODEL=/root/piper-voices/de_DE-kerstin-low.onnx
-SKILL_FILE=/root/.claude/skills/german_tutor_skill/SKILL.md
-CLAUDE_BIN=/root/.local/bin/claude
-HISTORY_DIR=/root/ai
+PIPER_MODEL=/usr/local/share/piper-voices/de_DE-kerstin-low.onnx
+SKILL_FILE=/etc/german-trainer/SKILL.md
+CLAUDE_BIN=/usr/local/bin/claude
+HISTORY_DIR=/var/lib/german-trainer
 ```
+
+The AGI runs as the Asterisk user with no privilege elevation, so every path
+in the `.env` must be readable by it — nothing under `/root`. `HISTORY_DIR`
+only hosts the per-call private directories (0700, removed at the end of the
+call); `task install` creates `/var/lib/german-trainer` for it, owned by
+`asterisk`. Numbers and booleans are parsed strictly: a malformed value stops
+the call before `ANSWER` and is named by `german_trainer --check-profile`.
 
 ### 2. Install Piper voice (optional, for local TTS)
 
 ```bash
-mkdir -p /root/piper-voices
+mkdir -p /usr/local/share/piper-voices
 pip3 install piper-tts
 # Download German female voice
-wget -O /root/piper-voices/de_DE-kerstin-low.onnx \
+wget -O /usr/local/share/piper-voices/de_DE-kerstin-low.onnx \
   "https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/kerstin/low/de_DE-kerstin-low.onnx"
-wget -O /root/piper-voices/de_DE-kerstin-low.onnx.json \
+wget -O /usr/local/share/piper-voices/de_DE-kerstin-low.onnx.json \
   "https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/kerstin/low/de_DE-kerstin-low.onnx.json"
 ```
 
-### 3. Copy skill file
+### 3. Prompts and themes
+
+`task install` (step 1, and again on every `task deploy`) copies `SKILL.md`
+and `summary_skill.md` to `/etc/german-trainer/` (root:asterisk 0640), adds
+`themes.txt` there if it is missing, and creates the `HISTORY_DIR` above. Once
+the `.env` is edited, check a profile as the call will see it:
 
 ```bash
-mkdir -p /root/.claude/skills/german_tutor_skill
-cp skill.md /root/.claude/skills/german_tutor_skill/SKILL.md
+sudo -u asterisk /usr/share/asterisk/agi-bin/german_trainer --check-profile german
 ```
 
 ### 4. Build and deploy
 
 ```bash
-task deploy
+task test      # optional: vet + race-enabled test suite
+task deploy    # build, install (no setuid), reload the dialplan
 ```
+
+`task install` copies `german_trainer`, `send_recording` and the
+`deploy/german_trainer_agi` wrapper to the AGI directory, owned by root, group
+`asterisk`, mode 0750. The program runs as the Asterisk user, exactly as in
+production; nothing is installed setuid.
+
+**Upgrading a manual install made with the old setuid wrapper.** The old
+dialplan called `AGI(german_trainer_wrapper)`, a setuid-root binary. `task
+install` now puts the unprivileged `german_trainer_agi` script under that name
+too, so calls keep working through the upgrade, but the program then runs as
+the Asterisk user. Before switching:
+
+- move every path the old `.env` points into `/root` (prompts, Piper voice,
+  `CLAUDE_BIN`, `HISTORY_DIR`) to a place the Asterisk user can read;
+- run `sudo -u asterisk /usr/share/asterisk/agi-bin/german_trainer --check-profile german`
+  (and the same for every ID in `PROFILE_IDS`);
+- change the dialplan to `AGI(german_trainer_agi)` and drop `Answer()` before
+  it (see step 5). The `german_trainer_wrapper` copy can be removed after that.
 
 ### 5. Configure Asterisk dialplan
 
-Add to your `/etc/asterisk/extensions.conf`:
+Add to your `/etc/asterisk/extensions.conf` (the full example, with an
+optional recording subroutine, is `asterisk/extensions_german.conf`):
 
 ```ini
 [german-training]
-exten => 555,1,Answer()
- same => n,AGI(german_trainer_wrapper)
+exten => 555,1,Set(AGISIGHUP=no)
+ same => n,AGI(german_trainer_agi)
  same => n,Hangup()
 ```
+
+There is no `Answer()` before the AGI: the program answers the call itself,
+once the configuration and the call's providers are ready, so a call that
+cannot work rings out instead of being answered into silence. `AGISIGHUP=no` keeps the process alive after the hangup so the post-call
+report is delivered; the app detects the hangup from the next AGI reply and by
+probing the channel between the stages of a turn. If you record calls with
+MixMonitor, build the file name from `${UNIQUEID}`, never from caller data such
+as `${CALLERID(number)}`: the name ends up in the command MixMonitor runs.
 
 Include the context in your outbound dial context:
 
@@ -146,7 +191,8 @@ Dial `555` from a SIP phone connected to Asterisk. Music plays while the AI gene
 
 | Command | Description |
 |---|---|
-| `task build` | Compile Go binary and C wrapper |
+| `task build` | Compile `german_trainer` and `send_recording` |
+| `task test` | `go vet` and the race-enabled test suite |
 | `task install` | Build + deploy to Asterisk AGI directory |
 | `task deploy` | Build + deploy + reload Asterisk dialplan |
 | `task logs` | Tail the AGI log |
@@ -172,15 +218,20 @@ endpoint, so switching servers or models needs no rebuild:
 ```bash
 STT_ENGINE=custom
 CUSTOM_STT_URL=https://dialog.praxisconcierge.de/api/v1/transcribe
-CUSTOM_STT_API_KEY=...            # empty: no Authorization header is sent
-CUSTOM_STT_MODEL=                 # empty: the field is not sent at all
-CUSTOM_STT_LANGUAGE=de            # "auto": the field is not sent, endpoint decides
-CUSTOM_STT_TIMEOUT=30             # seconds
+# Empty: no Authorization header is sent.
+CUSTOM_STT_API_KEY=...
+# Empty: the field is not sent at all.
+CUSTOM_STT_MODEL=
+# "auto": the field is not sent, the endpoint decides.
+CUSTOM_STT_LANGUAGE=de
+# Seconds.
+CUSTOM_STT_TIMEOUT=30
 
 # A self-hosted endpoint is a single point of failure, so keep a hosted engine
 # behind it. Empty disables the fallback.
 STT_FALLBACK_ENGINE=openrouter
-STT_FALLBACK_TIMEOUT=20           # seconds, caps whichever engine is the fallback
+# Seconds; caps whichever engine is the fallback.
+STT_FALLBACK_TIMEOUT=20
 ```
 
 On a failure of the primary engine (network error, timeout, 5xx, 503 "at
@@ -198,8 +249,9 @@ invent words out of silence. A reply *without* a `text` field (or one that is no
 JSON at all) is the opposite case: it counts as a failure and does go to the
 fallback, so a wrong URL answering `200` cannot masquerade as a silent caller.
 
-An unrecognised `STT_FALLBACK_ENGINE` is refused with an `ERROR` in the log
-instead of quietly resolving to Groq, so a typo cannot redirect the audio.
+An unrecognised `STT_ENGINE` or `STT_FALLBACK_ENGINE` is refused at startup
+(and by `--check-profile`) instead of quietly resolving to Groq, so a typo
+cannot redirect the audio. The same holds for TTS and LLM engine names.
 
 ## Switching TTS engine
 
@@ -358,10 +410,13 @@ fallback; `TEMPERATURE`, `MAX_TOKENS` and `RETRIES` apply to HTTP providers.
 
 Example — fast HTTP model on the call, Claude CLI for the report:
 ```bash
-LLM_ENGINE=claude              # baseline: the report inherits this
-LLM_DIALOG_ENGINE=openrouter   # the live conversation only
+# Baseline: the report inherits this.
+LLM_ENGINE=claude
+# The live conversation only.
+LLM_DIALOG_ENGINE=openrouter
 LLM_MODEL=mistralai/mistral-medium-3-5
-LLM_DIALOG_REASONING=          # must stay empty, see below
+# Must stay empty, see below.
+LLM_DIALOG_REASONING=
 ```
 
 Latency is the binding constraint for the dialog: a turn already costs the
@@ -375,10 +430,11 @@ mistral-medium-3-5 from 0.7s to 6.2s. Leave it empty unless the model needs it.
 
 ## How it works
 
-1. **Call starts** → Asterisk runs AGI script via setuid wrapper
+1. **Call starts** → Asterisk runs the AGI through `german_trainer_agi` (as the Asterisk user); the configuration is checked before `ANSWER`
 2. **Greeting** → music plays while the LLM generates a German greeting and TTS synthesizes it, then the audio plays
 3. **Listen** → records user speech (up to 2.5 min, stops after 5s silence)
-4. **Transcribe** → sends audio to Groq Whisper API (~0.5s)
+4. **Transcribe** → sends audio to the engine chosen by `STT_ENGINE` (the self-hosted whisper in production), with `STT_FALLBACK_ENGINE` behind it
 5. **Respond** → music plays through transcription, LLM response and TTS synthesis, then the audio plays
 6. **Repeat** → up to 25 turns per call
 7. **End** → caller hangup, the turn limit or a terminal failure triggers cleanup (history + temp files deleted). Goodbye phrases are ordinary dialog input and never trigger a hangup.
+8. **Failures** → a reply that cannot be synthesized or played is replaced by a fixed spoken line, never by silence; three failures in a row end the call with an apology, and when both voices fail the call ends after the optional `FAILURE_SOUND`.

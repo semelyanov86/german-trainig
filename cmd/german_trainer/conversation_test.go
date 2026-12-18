@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"german-trainer/internal/agi"
 	"german-trainer/internal/config"
 )
 
@@ -88,7 +89,8 @@ func TestGoodbyeDoesNotHangUp(t *testing.T) {
 			channel := &conversationChannel{t: t, utterances: len(tc.utterances)}
 			channel.input.WriteString("agi_uniqueid: 123.1\n\n")
 			var events bytes.Buffer
-			runCall(cfg, log.New(&events, "", 0), channel, channel)
+			logger := log.New(&events, "", 0)
+			runCall(testLifetime(), cfg, logger, agi.NewChannel(channel, channel, logger))
 			if channel.hangupRequested || channel.recordings != len(tc.utterances)+1 || channel.playbacks != len(tc.utterances)+1 {
 				t.Fatalf("call ended before caller hangup: recordings=%d playbacks=%d hangup_requested=%t\n%s", channel.recordings, channel.playbacks, channel.hangupRequested, events.String())
 			}
@@ -126,6 +128,8 @@ func (c *conversationChannel) Write(p []byte) (int, error) {
 	command := strings.TrimSpace(string(p))
 	reply := "200 result=0\n"
 	switch {
+	case command == "CHANNEL STATUS":
+		reply = "200 result=6\n" // an answered channel is Up
 	case strings.HasPrefix(command, "RECORD FILE "):
 		c.recordings++
 		if c.recordings > c.utterances {

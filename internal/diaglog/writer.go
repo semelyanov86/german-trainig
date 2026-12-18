@@ -9,11 +9,18 @@ import (
 )
 
 var httpStatus = regexp.MustCompile(`\bHTTP ([1-5][0-9][0-9])\b`)
-var sttFallbackAttempt = regexp.MustCompile(`(?s)\bWARN (Custom|Groq|Polza|OpenRouter) STT failed .*falling back to (Custom|Groq|Polza|OpenRouter)\s*$`)
-var sttFallbackAnswered = regexp.MustCompile(`\b(Custom|Groq|Polza|OpenRouter) STT answered instead of (Custom|Groq|Polza|OpenRouter)\s*$`)
-var ttsFallback = regexp.MustCompile(`(?s)\bWARN TTS ([a-z]+) (failed|rejected this reply|has no place for this call) .*through ([a-z]+)\s*$`)
+
+// The fallback events are recognised only as the whole line the application
+// writes, from its timestamp on, and only with engine names from a closed
+// list: a provider error that happens to end in "... through x" must neither
+// pass as a switch nor smuggle its own words into the fields.
+const logStamp = `^(?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} )?`
+
+var sttFallbackAttempt = regexp.MustCompile(logStamp + `WARN (Custom|Groq|Polza|OpenRouter) STT failed [\s\S]*, falling back to (Custom|Groq|Polza|OpenRouter)\n$`)
+var sttFallbackAnswered = regexp.MustCompile(logStamp + `(Custom|Groq|Polza|OpenRouter) STT answered instead of (Custom|Groq|Polza|OpenRouter)\n$`)
+var ttsFallback = regexp.MustCompile(logStamp + `WARN TTS (custom) (failed|rejected this reply|has no place for this call) \([\s\S]*\),? (?:speaking it|the rest of the call speaks|the call speaks) through (elevenlabs|openai|polza|openrouter|yandex|piper)\n$`)
 var ttsFallbackOutcome = map[string]string{"failed": "switch", "rejected this reply": "reply", "has no place for this call": "no_place"}
-var safeProgress = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (Summary: generated \d+ chars|Summary: webhook sent, status 2\d\d|Cleanup complete|Private session started)\n$`)
+var safeProgress = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (Summary: generated \d+ chars|Summary: webhook sent, status 2\d\d|Summary: report not delivered|Cleanup complete|Private session started)\n$`)
 
 // The complete event must match. An appended transcript, URL or provider error
 // must never bypass the private log boundary through a diagnostic prefix.
@@ -21,11 +28,11 @@ var safeCallEvent = regexp.MustCompile(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} (` 
 	`Call started uniqueid=(?:[0-9]+(?:\.[0-9]+)?|unknown)|` +
 	`Call turn uniqueid=(?:[0-9]+(?:\.[0-9]+)?|unknown) turn=[0-9]+|` +
 	`Call ended uniqueid=(?:[0-9]+(?:\.[0-9]+)?|unknown) turn=[0-9]+ ` +
-	`stage=(?:setup|answer|greeting_hold|greeting_llm|greeting_playback|record|thinking_hold|silence_prompt|stt|stt_fallback_playback|farewell_llm|farewell_playback|dialog_llm|dialog_fallback_playback|outage_playback|reply_playback) ` +
-	`reason=(?:unexpected_exit|session_error|prompt_error|channel_closed|greeting_llm_error|record_failed|farewell|dialog_errors|turn_limit) ` +
+	`stage=(?:setup|answer|greeting_hold|greeting_llm|greeting_playback|record|record_fallback_playback|thinking_hold|silence_prompt|stt|stt_fallback_playback|history_fallback_playback|farewell_llm|farewell_playback|dialog_llm|dialog_fallback_playback|outage_playback|reply_playback) ` +
+	`reason=(?:unexpected_exit|agi_error|config_error|session_error|prompt_error|answer_failed|channel_closed|greeting_llm_error|record_failed|record_errors|stt_errors|history_errors|tts_errors|tts_failed|terminated|farewell|dialog_errors|turn_limit) ` +
 	`alive=(?:true|false) hangup_requested=(?:true|false) ` +
-	`disconnect=(?:none|asterisk_hangup|dead_channel|write_error|input_error|input_eof) ` +
-	`agi_command=(?:none|answer|hangup|record|playback|start_moh|stop_moh|other) ` +
+	`disconnect=(?:none|asterisk_hangup|reply_hangup|dead_channel|channel_down|write_error|input_error|input_eof|protocol_error|reply_timeout|signal_hangup|terminated) ` +
+	`agi_command=(?:none|answer|hangup|status|record|playback|start_moh|stop_moh|other) ` +
 	`agi_status=[0-9]+ agi_result=-?[0-9]+ agi_result_known=(?:true|false) duration_seconds=[0-9]+)\n$`)
 
 // Writer is the final log boundary for a private profile. Provider errors may

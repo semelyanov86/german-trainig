@@ -105,14 +105,14 @@ func TestYandexHTTPAndAsteriskAudio(t *testing.T) {
 			t.Errorf("wrong synthesis request: %+v", payload)
 		}
 		encoder := json.NewEncoder(w)
-		encoder.Encode(map[string]interface{}{"result": map[string]interface{}{"textChunk": map[string]string{"text": "Привет!"}}})
+		_ = encoder.Encode(map[string]interface{}{"result": map[string]interface{}{"textChunk": map[string]string{"text": "Привет!"}}})
 		for _, part := range [][]byte{wave[:300], wave[300:]} {
-			encoder.Encode(map[string]interface{}{"result": map[string]interface{}{"audioChunk": map[string][]byte{"data": part}}})
+			_ = encoder.Encode(map[string]interface{}{"result": map[string]interface{}{"audioChunk": map[string][]byte{"data": part}}})
 		}
 	}))
 	defer server.Close()
 	y := YandexSynth{cfg: Config{YandexToken: "test-key", YandexFolderID: "test-folder", TempDir: t.TempDir(), SessionID: "test"}, logger: log.New(io.Discard, "", 0), client: &http.Client{Transport: yandexTransport{server.URL}}}
-	path, files, err := y.Synthesize("Привет!")
+	path, files, err := y.Synthesize(context.Background(), "Привет!")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,10 +137,13 @@ func TestYandexFailureNeverReturnsPlayablePartialAudio(t *testing.T) {
 		{"late error", `{"result":{"audioChunk":{"data":"UklGRg=="}}}{"error":{"code":8,"message":"private-input test-key"}}`, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.status); io.WriteString(w, tc.body) }))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
 			defer server.Close()
 			y := YandexSynth{cfg: Config{YandexToken: "test-key", TempDir: t.TempDir()}, logger: log.New(io.Discard, "", 0), client: &http.Client{Transport: yandexTransport{server.URL}}}
-			path, files, err := y.Synthesize("private-input")
+			path, files, err := y.Synthesize(context.Background(), "private-input")
 			if path != "" || err == nil || strings.Contains(err.Error(), "private-input") || strings.Contains(err.Error(), "test-key") {
 				t.Fatalf("failure exposes partial audio or input: path=%q err=%v", path, err)
 			}
@@ -154,20 +157,20 @@ func TestYandexFailureNeverReturnsPlayablePartialAudio(t *testing.T) {
 func testYandexWAV() []byte {
 	var b bytes.Buffer
 	b.WriteString("RIFF")
-	binary.Write(&b, binary.LittleEndian, uint32(36+48000))
+	_ = binary.Write(&b, binary.LittleEndian, uint32(36+48000))
 	b.WriteString("WAVEfmt ")
-	binary.Write(&b, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&b, binary.LittleEndian, uint32(16))
 	for _, value := range []uint16{1, 1} {
-		binary.Write(&b, binary.LittleEndian, value)
+		_ = binary.Write(&b, binary.LittleEndian, value)
 	}
 	for _, value := range []uint32{24000, 48000} {
-		binary.Write(&b, binary.LittleEndian, value)
+		_ = binary.Write(&b, binary.LittleEndian, value)
 	}
 	for _, value := range []uint16{2, 16} {
-		binary.Write(&b, binary.LittleEndian, value)
+		_ = binary.Write(&b, binary.LittleEndian, value)
 	}
 	b.WriteString("data")
-	binary.Write(&b, binary.LittleEndian, uint32(48000))
+	_ = binary.Write(&b, binary.LittleEndian, uint32(48000))
 	b.Write(make([]byte, 48000))
 	return b.Bytes()
 }

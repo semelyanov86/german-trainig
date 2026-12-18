@@ -1,64 +1,45 @@
 package tts
 
 import (
-	"fmt"
-	"io"
+	"context"
 	"log"
-	"net/http"
-	"os"
-	"os/exec"
-	"strings"
 	"time"
 )
 
+const openAITTSEndpoint = "https://api.openai.com/v1/audio/speech"
+
 type OpenAISynth struct {
-	cfg    Config
-	logger *log.Logger
+	cfg      Config
+	logger   *log.Logger
+	endpoint string // empty: openAITTSEndpoint; set by tests
 }
 
-func (o *OpenAISynth) Synthesize(text string) (string, []string, error) {
+func (o *OpenAISynth) Synthesize(ctx context.Context, text string) (string, []string, error) {
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, fileEngineTimeout)
+	defer cancel()
 
-	payload := fmt.Sprintf(`{"model":"%s","input":%q,"voice":"%s","response_format":"mp3"}`,
-		o.cfg.OpenAIModel, text, o.cfg.OpenAIVoice)
-
-	req, err := http.NewRequest("POST", "https://api.openai.com/v1/audio/speech", strings.NewReader(payload))
+	endpoint := o.endpoint
+	if endpoint == "" {
+		endpoint = openAITTSEndpoint
+	}
+	// OpenAIAPIKey here is OPENAI_TTS_API_KEY: the dialog's OpenAI key never
+	// reaches the voice.
+	body, _, err := requestAudio(ctx, "openai", endpoint,
+		map[string]string{"Authorization": "Bearer " + o.cfg.OpenAIAPIKey},
+		map[string]string{"model": o.cfg.OpenAIModel, "input": text, "voice": o.cfg.OpenAIVoice, "response_format": "mp3"})
 	if err != nil {
-		return "", nil, fmt.Errorf("create request: %w", err)
+		return "", nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+o.cfg.OpenAIAPIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", nil, fmt.Errorf("openai tts request: %w", err)
+	base := o.cfg.audioBase()
+	mp3File, out8k := base+".mp3", base+"_8k.wav"
+	files := []string{mp3File, out8k}
+	if err := writeNew(mp3File, body); err != nil {
+		return "", files, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", nil, fmt.Errorf("openai tts HTTP %d: %s", resp.StatusCode, string(body))
+	if err := toPhoneWAV(ctx, "openai", mp3File, out8k, nil); err != nil {
+		return "", files, err
 	}
-
-	mp3File := o.cfg.audioBase() + ".mp3"
-	out, err := os.Create(mp3File)
-	if err != nil {
-		return "", nil, fmt.Errorf("create mp3: %w", err)
-	}
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		out.Close()
-		return "", nil, fmt.Errorf("write mp3: %w", err)
-	}
-	out.Close()
-
-	out8k := mp3File[:len(mp3File)-4] + "_8k.wav"
-
-	ffCmd := exec.Command("ffmpeg", "-y", "-i", mp3File, "-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le", "-f", "wav", out8k)
-	if ffOut, err := ffCmd.CombinedOutput(); err != nil {
-		return "", []string{mp3File}, fmt.Errorf("ffmpeg error: %w, output: %s", err, string(ffOut))
-	}
-
 	o.logger.Printf("OpenAI TTS took %v", time.Since(start))
-	return out8k, []string{mp3File, out8k}, nil
+	return out8k, files, nil
 }

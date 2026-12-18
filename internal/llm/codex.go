@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"german-trainer/internal/proc"
 )
 
 // codexProvider uses the authenticated CLI user's subscription, just like
@@ -41,7 +44,7 @@ func newCodex(s Spec, logger *log.Logger) *codexProvider {
 	}
 }
 
-func (c *codexProvider) Complete(system string, messages []Message) (string, error) {
+func (c *codexProvider) Complete(ctx context.Context, system string, messages []Message) (string, error) {
 	// Both the system prompt and caller's transcript travel through stdin, not
 	// process arguments. JSON retains roles and escapes transcript delimiters.
 	type promptMessage struct {
@@ -53,7 +56,7 @@ func (c *codexProvider) Complete(system string, messages []Message) (string, err
 		Messages []promptMessage `json:"messages"`
 	}{System: system}
 	for _, m := range messages {
-		prompt.Messages = append(prompt.Messages, promptMessage{m.Role, m.Content})
+		prompt.Messages = append(prompt.Messages, promptMessage(m))
 	}
 	input, err := json.Marshal(prompt)
 	if err != nil {
@@ -75,15 +78,23 @@ func (c *codexProvider) Complete(system string, messages []Message) (string, err
 	}
 	if c.reasoning != "" {
 		// JSON string quoting is also valid TOML string quoting for CLI overrides.
-		effort, _ := json.Marshal(c.reasoning)
+		effort, err := json.Marshal(c.reasoning)
+		if err != nil {
+			return "", fmt.Errorf("codex reasoning effort: %w", err)
+		}
 		args = append(args, "-c", "model_reasoning_effort="+string(effort))
 	}
 	args = append(args, "-")
 	cmd := exec.Command("sudo", args...)
 	cmd.Dir = "/tmp" // the authenticated CLI user cannot enter HISTORY_DIR
-	cmd.Stdin = bytes.NewReader(input)
 	started := time.Now()
-	output, err := cmd.Output()
+	// The runner enforces the timeout as the CLI's own user; this deadline is
+	// the backstop a few seconds behind it, and the call's context cuts both
+	// short when the process is asked to stop.
+	ctx, cancel := context.WithTimeout(ctx, c.timeout+5*time.Second)
+	defer cancel()
+	res, err := proc.Run(ctx, cmd, bytes.NewReader(input), maxCLIOutput)
+	output := res.Stdout
 	if err != nil {
 		// The CLI can print prompts and partial replies to stderr. Keep them out
 		// of diagnostics; the exit status and JSON error event identify failures.

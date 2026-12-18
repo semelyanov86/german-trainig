@@ -49,8 +49,9 @@ never triggers a hangup. The caller ends the call; the existing turn limit and
 failure guards still apply. Legacy `FAREWELL_PHRASES`, `FAREWELL_LINE` and
 `FAREWELL_MODE` settings are ignored and can be removed from existing configs.
 
-`MAX_RECORD_SECONDS` limits one caller utterance (1–900 seconds); its default
-remains 150 for the trainer. Silence of five seconds or `#` ends it earlier.
+`MAX_RECORD_SECONDS` limits one caller utterance (2–900 seconds); its default
+remains 150 for the trainer. A value of 1 was accepted before but could never
+yield a turn (an utterance needs 1.2s of speech) and is now refused. Silence of five seconds or `#` ends it earlier.
 `GREETING_NOTICE`, when set, is prepended verbatim
 to the generated greeting, providing a caller notice independently of the LLM.
 
@@ -67,12 +68,52 @@ provider responses, request URLs or CLI stderr. Per-call history files have
 mode `0600` and are removed after the call. The German logging default remains
 true.
 
+The log file is `LOG_FILE` (default `/tmp/german_trainer.log`, the old fixed
+path). It is opened with mode `0600` and without following a symlink; an
+existing file is narrowed to `0600` on the next call, so it must be owned by
+the service user. Read it as that user (`task logs` uses
+`sudo -u asterisk`). With utterances logged (the German default) the log holds
+caller speech: consider `LOG_UTTERANCES=false` there too, or point `LOG_FILE`
+at a directory with a retention policy. No webhook URL is ever logged.
+
+`FAILURE_SOUND` names an optional prerecorded Asterisk sound (letters, digits,
+`_`, `-`, `+`, `/`; no extension) played when neither the primary nor the
+fallback voice can speak; the call then ends with reason `tts_failed`, also
+when another failure led to that closing line. It is reset for named profiles,
+like the other spoken lines.
+
+All values are parsed strictly. A number that is malformed, negative where it
+cannot be, overflowing or outside its range (`*_RETRIES` 0–10, token limits
+0–1,000,000, timeouts 0–600 seconds) and a boolean other than lowercase
+`true`/`false` stop the call before `ANSWER`; the value itself is never
+printed. `TRUE`, `True` or `False` used to read as false and are refused now
+rather than turning `LOG_UTTERANCES` or `SUMMARY_ENABLED` on. Such a value
+fails the loading of the configuration itself, before the log of the profile
+is known: the call writes `ERROR configuration, the call was not answered:
+<key> …` to the default log (`/tmp/german_trainer.log`) and no `Call ended`
+event. A configuration that loads but does not hold together (an unknown
+engine, a missing prompt) is logged as `config_error` in the profile's log.
+`german_trainer --check-profile <id>` reports both kinds.
+`0` keeps its old meaning ("use the default") wherever it had one. An unknown
+engine name — STT, STT fallback, TTS, TTS fallback, style tags, LLM dialog or
+summary — is refused the same way instead of silently selecting another
+provider. Run `--check-profile` after every vault change.
+
 The log also retains `Call started`, `Call turn` and `Call ended` events for
 every profile, including private ones. They contain the numeric Asterisk
 `uniqueid` for CDR correlation, turn number, final stage, fixed exit reason,
 duration and numeric AGI status/result. `hangup_requested=true` means the app
 is about to issue its own hangup; `disconnect=asterisk_hangup`, `dead_channel`,
-`input_eof`, `input_error` or `write_error` describes the observed AGI closure.
+`channel_down` (a probe found the channel in a state other than Up),
+`input_eof`, `input_error`, `write_error`, `reply_hangup` (a reply labelled
+`(hangup)`), `protocol_error` (a reply without an AGI status),
+`reply_timeout` (no reply within the command's deadline), `signal_hangup`
+(SIGHUP) or `terminated` (SIGTERM/SIGINT) describes the observed AGI closure.
+Exit reasons include `agi_error`, `config_error`, `answer_failed`,
+`record_errors`, `stt_errors`, `history_errors`, `tts_errors` (the third
+failure in a row was the voice's; the outage line was spoken) and `tts_failed`
+(the voice could not say even a fixed line) besides the earlier ones. A report that was generated but not delivered is logged as
+`Summary: report not delivered` for every profile.
 This does not identify who sent a SIP BYE or its network cause. Exit events
 are written before final-recording transcription and post-call report work,
 so that their timestamp reflects the observed end of the conversation.
@@ -83,14 +124,17 @@ URLs or provider error bodies.
 report model and inserts the saved transcript verbatim in the delivered report.
 The German `analysis` format and its report-size diagnostic remain unchanged.
 If advice generation fails, the transcript is delivered with an explicit
-technical-error note. Temporary audio and history of profiles with
-`LOG_UTTERANCES=false` live in a random 0700 session directory under
-`HISTORY_DIR`, removed after report delivery. TTS uses this same directory,
+technical-error note. Temporary audio and history of every call live in a
+random 0700 session directory under `HISTORY_DIR` (or the system temp
+directory when it is empty), removed after report delivery; `HISTORY_DIR`
+must be writable by the service user. TTS uses this same directory,
 including partial output. Production cleans abandoned directories after 12h.
 The transcript/advice mode records replies after successful playback, includes
 spoken technical fallbacks, and transcribes a usable final recording after
-hangup. The transcript is recognized speech; interrupted assistant playback
-cannot be represented as a reliable complete utterance.
+hangup — only in this mode: an `analysis` report or a profile without a report
+never transcribes the final recording. The transcript is recognized speech;
+interrupted assistant playback cannot be represented as a reliable complete
+utterance.
 
 ## Production routing and recording
 
@@ -108,6 +152,25 @@ Do not alter the shared `sub-monitor`, which serves other calls. Preserve
 `AGISIGHUP=no` on a route that needs a post-hangup report. The Ansible AGI
 wrapper already forwards arguments to the Go binary.
 
+With `AGISIGHUP=no` the app detects a hangup from the next AGI reply and probes
+the channel (`CHANNEL STATUS`) after STT, after the model and before playback,
+and after a failed request as well, so no new request starts (not even the
+spoken glitch line). A stage that is already running finishes, together with
+its own retries and fallback provider: with the shipped settings that is up to
+30+20 seconds of STT on 555 and 60+60 seconds on 777.
+`AGISIGHUP=yes` is also supported: the SIGHUP then cancels the request in
+flight, a reply Asterisk still owes (a `RECORD FILE`) gets 5 more seconds,
+and the report still runs. Switching it is an Ansible change to verify
+on a test call first.
+
+A recording subroutine such as `sub-monitor` (Ansible, not this repository)
+should build its file name from `${FILTER(0-9.,${UNIQUEID})}`: the name becomes
+part of the command MixMonitor runs at the end of the recording, so caller
+data such as `${CALLERID(number)}` does not belong in it, or only through
+`FILTER(0-9+,…)`. `send_recording` itself requires one absolute path,
+converts into a private temporary directory, refuses redirects and never
+prints the webhook URL.
+
 For another profile, update the Ansible vault-rendered `.env` with
 `PROFILE_IDS`, deploy the named profile file and its prompt files with
 appropriate ownership and permissions from `roles/german_trainer`, and add
@@ -117,9 +180,9 @@ notice before routing any calls. Crisis handling belongs after STT and the
 silence/noise guard, before the ordinary LLM turn in
 `cmd/german_trainer/main.go`; its escalation rules and human/emergency
 handoff need a separate design before a support profile goes live.
-The current Claude CLI backend passes the conversation in a process argument;
-use HTTP or Codex (stdin transport) for private calls unless that transport is
-changed.
+The Claude CLI backend passes the conversation through stdin, like Codex, so
+caller speech no longer appears in the process list; only the profile's fixed
+system prompt is still an argument (`--system-prompt`).
 
 ## Psychologist on 777
 

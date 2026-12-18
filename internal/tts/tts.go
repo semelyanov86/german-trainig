@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -9,8 +10,10 @@ import (
 	"time"
 )
 
+// Synthesizer is a file engine: one reply in, one finished 8 kHz WAV out.
+// tempFiles lists every file it created, a partial one after a failure too.
 type Synthesizer interface {
-	Synthesize(text string) (wavPath string, tempFiles []string, err error)
+	Synthesize(ctx context.Context, text string) (wavPath string, tempFiles []string, err error)
 }
 
 type Config struct {
@@ -70,12 +73,31 @@ func newStyled(engine string, cfg Config, logger *log.Logger) (*styled, Dialect)
 	return &styled{backend: newBackend(engine, cfg, logger), dialect: dialect, logger: logger, logUtterances: cfg.LogUtterances}, dialect
 }
 
-// fileEngines are the engines newBackend builds; anything else becomes Piper.
+// fileEngines are the engines newBackend builds. An empty TTS_ENGINE selects
+// Piper, the historical default.
 var fileEngines = map[string]bool{
 	"elevenlabs": true, "openai": true, "polza": true, "openrouter": true, "yandex": true, "piper": true,
 }
 
+// KnownEngine reports whether name selects a TTS engine.
+func KnownEngine(name string) bool {
+	return name == "" || name == "custom" || fileEngines[name]
+}
+
+// KnownFallbackEngine reports whether name can serve as TTS_FALLBACK_ENGINE:
+// empty (no fallback) or a file engine. The custom engine cannot stand in
+// for itself.
+func KnownFallbackEngine(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	return name == "" || fileEngines[name]
+}
+
 func newBackend(engine string, cfg Config, logger *log.Logger) Synthesizer {
+	if !KnownEngine(engine) || engine == "custom" {
+		// A typo must not send the reply to an engine nobody chose.
+		logger.Printf("ERROR unknown TTS engine %q", engine)
+		return unknownEngine(engine)
+	}
 	switch engine {
 	case "elevenlabs":
 		return &ElevenLabsSynth{cfg: cfg, logger: logger}
@@ -104,17 +126,17 @@ type styled struct {
 	logUtterances bool
 }
 
-func (s *styled) Synthesize(text string) (string, []string, error) {
+func (s *styled) Synthesize(ctx context.Context, text string) (string, []string, error) {
 	clean, err := cleanReply(s.dialect, text, s.logger, s.logUtterances)
 	if err != nil {
 		return "", nil, err
 	}
-	return s.backend.Synthesize(clean)
+	return s.backend.Synthesize(ctx, clean)
 }
 
 // speak adapts a file engine to the Speaker contract: one finished file.
-func (s *styled) speak(text string) (Audio, error) {
-	path, files, err := s.Synthesize(text)
+func (s *styled) speak(ctx context.Context, text string) (Audio, error) {
+	path, files, err := s.Synthesize(ctx, text)
 	if err != nil {
 		return &fileAudio{files: files}, err
 	}
@@ -139,4 +161,10 @@ func cleanReply(d Dialect, text string, logger *log.Logger, logUtterances bool) 
 		return "", errNothingToSpeak
 	}
 	return clean, nil
+}
+
+type unknownEngine string
+
+func (u unknownEngine) Synthesize(context.Context, string) (string, []string, error) {
+	return "", nil, fmt.Errorf("unknown TTS engine %q", string(u))
 }

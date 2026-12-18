@@ -11,9 +11,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
+
+	"german-trainer/internal/httpx"
 )
 
 const yandexTTSEndpoint = "https://tts.api.cloud.yandex.net/tts/v3/utteranceSynthesis"
@@ -27,7 +28,7 @@ type YandexSynth struct {
 	client *http.Client // nil uses the production client; injectable for HTTP contract checks
 }
 
-func (y *YandexSynth) Synthesize(text string) (string, []string, error) {
+func (y *YandexSynth) Synthesize(ctx context.Context, text string) (string, []string, error) {
 	start := time.Now()
 	auth, err := yandexAuthorization(y.cfg.YandexToken, y.cfg.YandexAuthType)
 	if err != nil {
@@ -64,11 +65,11 @@ func (y *YandexSynth) Synthesize(text string) (string, []string, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("yandex tts encode request: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, fileEngineTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", yandexTTSEndpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", nil, fmt.Errorf("yandex tts create request: %w", err)
+		return "", nil, fmt.Errorf("yandex tts create request: %w", httpx.StripURL(err))
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Content-Type", "application/json")
@@ -77,13 +78,13 @@ func (y *YandexSynth) Synthesize(text string) (string, []string, error) {
 	}
 	client := y.client
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = apiClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("yandex tts request: %w", err)
+		return "", nil, fmt.Errorf("yandex tts request: %w", httpx.StripURL(err))
 	}
-	defer resp.Body.Close()
+	defer httpx.Close(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		// Do not echo upstream text: it can contain the private input or secrets.
 		return "", nil, fmt.Errorf("yandex tts HTTP %d", resp.StatusCode)
@@ -105,13 +106,8 @@ func (y *YandexSynth) Synthesize(text string) (string, []string, error) {
 		return "", files, fmt.Errorf("yandex tts close audio: %w", closeErr)
 	}
 	// Create the destination privately before ffmpeg opens it for writing.
-	if err := os.WriteFile(wav, nil, 0600); err != nil {
-		return "", files, fmt.Errorf("yandex tts create wav: %w", err)
-	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-y", "-i", src,
-		"-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le", "-f", "wav", wav)
-	if err := cmd.Run(); err != nil {
-		return "", files, fmt.Errorf("yandex tts ffmpeg: %w", err)
+	if err := toPhoneWAV(ctx, "yandex", src, wav, nil); err != nil {
+		return "", files, err
 	}
 	y.logger.Printf("Yandex TTS took %v", time.Since(start))
 	return wav, files, nil

@@ -1,0 +1,12 @@
+#!/bin/sh
+# AGI entry point of the German trainer, the same wrapper the production role
+# installs. It runs as the Asterisk user, with no privilege change.
+#
+# Asterisk runs with real-time scheduling (-p), and a child inherits it: ffmpeg
+# or a CLI model would then compete with Asterisk's media timer at the same
+# real-time priority, and the call audio stutters. The process drops back to
+# the normal policy before the application starts.
+#
+# The binary is the one installed next to this script (Asterisk starts an AGI
+# by its full path), so an AGI directory other than the default needs no edit.
+exec chrt --other 0 nice -n 5 "$(dirname -- "$0")/german_trainer" "$@"

@@ -1,11 +1,14 @@
 package tts
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os/exec"
 	"strings"
 	"time"
+
+	"german-trainer/internal/proc"
 )
 
 type PiperSynth struct {
@@ -13,24 +16,24 @@ type PiperSynth struct {
 	logger *log.Logger
 }
 
-func (p *PiperSynth) Synthesize(text string) (string, []string, error) {
+func (p *PiperSynth) Synthesize(ctx context.Context, text string) (string, []string, error) {
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, fileEngineTimeout)
+	defer cancel()
 
-	outFile := p.cfg.audioBase() + ".wav"
-
+	base := p.cfg.audioBase()
+	outFile, out8k := base+".wav", base+"_8k.wav"
+	files := []string{outFile, out8k}
+	if err := writeNew(outFile, nil); err != nil {
+		return "", files, fmt.Errorf("piper create output: %w", err)
+	}
 	cmd := exec.Command("piper", "--model", p.cfg.PiperModel, "--output_file", outFile)
-	cmd.Stdin = strings.NewReader(text)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return "", nil, fmt.Errorf("piper error: %w, output: %s", err, string(out))
+	if _, err := proc.Run(ctx, cmd, strings.NewReader(text), 1<<20); err != nil {
+		return "", files, fmt.Errorf("piper error: %w", err)
 	}
-
-	out8k := outFile[:len(outFile)-4] + "_8k.wav"
-
-	ffCmd := exec.Command("ffmpeg", "-y", "-i", outFile, "-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le", "-f", "wav", out8k)
-	if out, err := ffCmd.CombinedOutput(); err != nil {
-		return "", []string{outFile}, fmt.Errorf("ffmpeg error: %w, output: %s", err, string(out))
+	if err := toPhoneWAV(ctx, "piper", outFile, out8k, nil); err != nil {
+		return "", files, err
 	}
-
 	p.logger.Printf("Piper TTS took %v", time.Since(start))
-	return out8k, []string{outFile, out8k}, nil
+	return out8k, files, nil
 }

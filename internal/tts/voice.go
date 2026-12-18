@@ -1,9 +1,11 @@
 package tts
 
 import (
+	"context"
 	"errors"
 	"log"
 	"strings"
+	"sync"
 )
 
 // Audio is a synthesized reply on its way to the caller, handed out as one or
@@ -13,8 +15,8 @@ import (
 // request instead of after the whole reply has been generated.
 type Audio interface {
 	// Next returns the next file to play, or "" once the reply is over. A
-	// non-nil error with "" reports a reply that broke off: every piece that
-	// did arrive has already been handed out.
+	// non-nil error with "" reports a reply that broke off (every piece that
+	// did arrive has already been handed out) or was stopped.
 	Next() (string, error)
 	// Files lists the temporary files written so far, for session cleanup.
 	// It is meaningful after a failed Speak too, for partial output.
@@ -27,11 +29,12 @@ type Audio interface {
 // Speaker is what a call talks through.
 type Speaker interface {
 	// Speak never returns a nil Audio, so its Files can always be collected.
-	Speak(text string) (Audio, error)
+	// It gives up as soon as ctx is done.
+	Speak(ctx context.Context, text string) (Audio, error)
 }
 
 type speaker interface {
-	speak(text string) (Audio, error)
+	speak(ctx context.Context, text string) (Audio, error)
 }
 
 type fileAudio struct {
@@ -64,11 +67,16 @@ type Voice struct {
 	onFallback              bool
 	session                 *customSession
 	logger                  *log.Logger
-	// broken counts replies in a row that broke off while they played, the
-	// one failure Speak cannot see itself; brokenPhrase tells whether the
-	// last one was the text's fault rather than the service's.
+	// broken counts how often the reply brokenText broke off while it
+	// played, the one failure Speak cannot see itself; brokenPhrase tells
+	// whether the last break was the text's fault rather than the service's.
+	// The count belongs to one reply: a break of an earlier reply says
+	// nothing about the next one.
 	broken       int
 	brokenPhrase bool
+	brokenText   string
+	// releasing waits for a place given back in the middle of the call.
+	releasing sync.WaitGroup
 }
 
 // Open prepares the voice of one call and returns the expression-tag dialect
@@ -110,72 +118,121 @@ func Open(engine string, cfg Config, logger *log.Logger) (*Voice, Dialect) {
 }
 
 // Speak synthesizes one reply, on the fallback when the primary engine fails.
-func (v *Voice) Speak(text string) (Audio, error) {
+func (v *Voice) Speak(ctx context.Context, text string) (Audio, error) {
 	if v.onFallback {
-		return v.fallback.speak(text)
+		return v.fallback.speak(ctx, text)
+	}
+	if text != v.brokenText {
+		v.broken, v.brokenText = 0, ""
 	}
 	// A reply that broke off during playback is repeated once on the same
-	// voice (the caller asks for it again); a second break in a row is the
-	// same verdict as a failure before the first audio.
+	// voice (the caller asks for it again); a second break of the same reply
+	// is the same verdict as a failure before the first audio.
 	if v.broken >= 2 && v.fallback != nil {
-		v.broken = 0
+		v.broken, v.brokenText = 0, ""
 		if v.brokenPhrase {
 			v.logger.Printf("WARN TTS %s rejected this reply (it broke off twice during playback), speaking it through %s", v.primaryName, v.backupName)
 		} else {
 			v.logger.Printf("WARN TTS %s failed (replies broke off twice during playback), the rest of the call speaks through %s", v.primaryName, v.backupName)
-			v.onFallback = true
+			v.switchToFallback()
 		}
-		return v.fallback.speak(text)
+		return v.fallback.speak(ctx, text)
 	}
-	audio, err := v.primary.speak(text)
+	audio, err := v.primary.speak(ctx, text)
 	if err == nil {
-		return &watchedAudio{Audio: audio, voice: v}, nil
-	}
-	if v.fallback == nil || errors.Is(err, errNothingToSpeak) {
-		return audio, err
+		return &watchedAudio{Audio: audio, voice: v, text: text}, nil
 	}
 	var failure *customError
-	if errors.As(err, &failure) && failure.phrase {
+	if v.fallback == nil || ctx.Err() != nil || !errors.As(err, &failure) {
+		// Only the service's own failures move a reply: a local one (the
+		// disk, an empty reply) says nothing about the voice, and the call
+		// keeps it and its place on the server.
+		return audio, err
+	}
+	// The reply leaves the primary here, and with it its count of breaks:
+	// the same text asked for later (a fixed line) is a new reply.
+	v.broken, v.brokenText = 0, ""
+	if failure.phrase {
 		v.logger.Printf("WARN TTS %s rejected this reply (%v), speaking it through %s", v.primaryName, err, v.backupName)
 	} else {
 		v.logger.Printf("WARN TTS %s failed (%v), the rest of the call speaks through %s", v.primaryName, err, v.backupName)
-		v.onFallback = true
+		v.switchToFallback()
 	}
-	return v.fallback.speak(text)
+	fallback, ferr := v.fallback.speak(ctx, text)
+	if ferr != nil {
+		// Both voices failed: the partial files of both go to cleanup.
+		return &fileAudio{files: append(filesOf(audio), filesOf(fallback)...)}, ferr
+	}
+	return &fallbackAudio{Audio: fallback, extra: filesOf(audio)}, nil
+}
+
+// switchToFallback moves the rest of the call to the fallback and gives the
+// place on the primary server back now, not at the hangup: the server has
+// few places, and this call will not use its own again.
+func (v *Voice) switchToFallback() {
+	v.onFallback = true
+	if s := v.session; s != nil {
+		v.session = nil
+		v.releasing.Add(1)
+		go func() {
+			defer v.releasing.Done()
+			s.close()
+		}()
+	}
 }
 
 // watchedAudio tells the Voice how a reply of the primary engine ended.
 type watchedAudio struct {
 	Audio
 	voice *Voice
+	text  string
 }
 
 func (a *watchedAudio) Next() (string, error) {
 	path, err := a.Audio.Next()
 	if path == "" {
-		a.voice.ended(err)
+		a.voice.ended(a.text, err)
 	}
 	return path, err
 }
 
-func (v *Voice) ended(err error) {
+// fallbackAudio is a fallback reply that also carries the partial files of
+// the primary's failed attempt, for cleanup.
+type fallbackAudio struct {
+	Audio
+	extra []string
+}
+
+func (a *fallbackAudio) Files() []string { return append(a.Audio.Files(), a.extra...) }
+
+// ended records how a reply of the primary ended. Only a break the service
+// reported counts: a stop (the caller hung up) or a local disk error says
+// nothing about the voice.
+func (v *Voice) ended(text string, err error) {
+	var failure *customError
 	if err == nil {
-		v.broken = 0
+		v.broken, v.brokenText = 0, ""
 		return
 	}
-	var failure *customError
+	if !errors.As(err, &failure) || !failure.broke {
+		return
+	}
+	if text != v.brokenText {
+		v.broken, v.brokenText = 0, text
+	}
 	v.broken++
-	v.brokenPhrase = errors.As(err, &failure) && failure.phrase
+	v.brokenPhrase = failure.phrase
 }
 
 // Close gives the call's place on the server back. A forgotten place frees
 // itself after five minutes, but a slot held that long after the hangup is
-// a slot another call could not get.
+// a slot another call could not get. Close may be called more than once.
 func (v *Voice) Close() {
 	if v.session != nil {
 		v.session.close()
 		v.session = nil
 	}
+	v.releasing.Wait()
 }
 
 // fallbackFor builds the fallback engine with its own dialect. It filters the

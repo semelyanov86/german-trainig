@@ -20,8 +20,13 @@ type decimator struct {
 	buf    []float64 // input not consumed yet, led by the filter history
 }
 
+// maxDecimation is the highest supported input rate over the phone rate
+// (48 kHz). The filter steps over factor input samples per output sample, and
+// a step longer than the filter itself would leave input behind unread.
+const maxDecimation = 6
+
 func newDecimator(inRate int) (*decimator, error) {
-	if inRate <= 0 || inRate%phoneRate != 0 {
+	if inRate <= 0 || inRate%phoneRate != 0 || inRate/phoneRate > maxDecimation {
 		return nil, fmt.Errorf("unsupported sample rate %d", inRate)
 	}
 	d := &decimator{factor: inRate / phoneRate}
@@ -71,6 +76,8 @@ func (d *decimator) push(in []int16) []int16 {
 		}
 		out = append(out, clamp16(acc))
 	}
+	// i stops at the first window that does not fit, never past the end:
+	// factor is far below the filter length.
 	d.buf = append(d.buf[:0], d.buf[i:]...)
 	return out
 }

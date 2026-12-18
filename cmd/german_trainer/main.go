@@ -1,15 +1,16 @@
 package main
 
 import (
-	"encoding/binary"
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
-	"path/filepath"
+	"os/signal"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
-	"unicode"
 
 	"german-trainer/internal/agi"
 	"german-trainer/internal/config"
@@ -26,7 +27,6 @@ import (
 const (
 	maxTurns   = 25
 	silenceSec = 5
-	logFile    = "/tmp/german_trainer.log"
 	envFile    = "/etc/german-trainer/.env"
 	// Dedicated Asterisk MOH class for the "thinking" pause. It holds a pool of
 	// AI-generated calm instrumental tracks with sort=random, so each hold plays
@@ -41,9 +41,13 @@ const (
 	// 2026-08-19 call came back with ~1.02s (8160 samples) of line noise, out of
 	// which the STT engine then invented words.
 	minSpeechSamples = 9600 // 1.2s
-	// After this many dialog failures in a row the call ends with a spoken
-	// apology instead of looping through turns the model cannot answer.
+	// After this many technical failures in a row the call ends with a spoken
+	// apology instead of looping through turns nobody can answer.
 	maxConsecutiveErrors = 3
+	// postCallTimeout bounds everything after the hangup: the last
+	// transcription, the report (a CLI report may take ten minutes) and its
+	// delivery. Only SIGTERM cuts it shorter.
+	postCallTimeout = 20 * time.Minute
 )
 
 // Retry profiles per task. A dialog turn is retried with the caller waiting on
@@ -63,7 +67,10 @@ var (
 )
 
 func main() {
-	args := os.Args[1:]
+	os.Exit(run(os.Args[1:], envFile))
+}
+
+func run(args []string, envPath string) int {
 	validateOnly := len(args) == 2 && args[0] == "--check-profile"
 	if validateOnly {
 		args = args[1:]
@@ -71,28 +78,37 @@ func main() {
 	profileID, err := selectedProfile(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
-	cfg, err := config.LoadProfile(envFile, profileID)
+	cfg, err := config.LoadProfile(envPath, profileID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config: %v\n", err)
-		os.Exit(1)
+		if !validateOnly {
+			noteStartupFailure(startupLog, err)
+		}
+		return 1
 	}
 	if validateOnly {
-		if err := validateProfile(cfg); err != nil {
+		if err := checkConfig(cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "profile validation: %v\n", err)
-			os.Exit(1)
+			return 1
 		}
-		fmt.Printf("profile=%s language=%s max_record_seconds=%d summary_mode=%s\n", cfg.ProfileID, cfg.Language, cfg.MaxRecordSeconds, cfg.SummaryMode)
-		return
+		fmt.Printf("profile=%s language=%s max_record_seconds=%d summary_mode=%s dialog=%s summary=%s stt=%s tts=%s\n",
+			cfg.ProfileID, cfg.Language, cfg.MaxRecordSeconds, cfg.SummaryMode,
+			cfg.LLMDialogEngine, reportEngine(cfg), sttName(cfg.STTEngine), ttsName(cfg.TTSEngine))
+		return 0
 	}
 
-	lf, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	lf, err := openLog(cfg.LogFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cannot open log: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-	defer lf.Close()
+	defer func() {
+		if err := lf.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "cannot close log: %v\n", err)
+		}
+	}()
 	var logger *log.Logger
 	if cfg.LogUtterances {
 		logger = log.New(lf, "", log.LstdFlags)
@@ -100,26 +116,170 @@ func main() {
 		logger = log.New(diaglog.Writer{Output: lf, ProfileID: cfg.ProfileID}, "", log.LstdFlags)
 	}
 
-	runCall(cfg, logger, os.Stdin, os.Stdout)
+	ch := agi.NewChannel(agiInput(), os.Stdout, logger)
+	life, stop := watchSignals(ch, logger)
+	defer stop()
+	runCall(life, cfg, logger, ch)
+	return 0
 }
 
-func runCall(cfg *config.Config, logger *log.Logger, input io.Reader, output io.Writer) {
-	ch := agi.NewChannel(input, output, logger)
-	ch.ReadVars()
+// startupLog receives a configuration that cannot be loaded at all. Its
+// LOG_FILE is unknown then, so the line goes to the default log, where
+// `task logs` looks: Asterisk keeps nothing of an AGI's stderr.
+var startupLog = config.DefaultLogFile
+
+// noteStartupFailure records why a call could not start. The error names keys
+// and files, never a value.
+func noteStartupFailure(path string, cause error) {
+	f, err := openLog(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot open log: %v\n", err)
+		return
+	}
+	_, werr := fmt.Fprintf(f, "%s ERROR configuration, the call was not answered: %v\n", time.Now().Format("2006/01/02 15:04:05"), cause)
+	if err := f.Close(); werr == nil {
+		werr = err
+	}
+	if werr != nil {
+		fmt.Fprintf(os.Stderr, "cannot write the log: %v\n", werr)
+	}
+}
+
+// openLog opens the log for appending, readable by the service user only. A
+// file that already exists is narrowed to 0600 too, and a symlink planted in
+// place of the log is refused rather than followed. A file others can read
+// that this user cannot narrow (it belongs to someone else) is refused as
+// well: the log holds the caller's speech, and a call that cannot keep it
+// private does not start.
+func openLog(path string) (*os.File, error) {
+	return openLogWith(path, func(f *os.File) error { return f.Chmod(0600) })
+}
+
+// openLogWith is openLog with the narrowing step given, so that a test can
+// stand in for a file this user does not own.
+func openLogWith(path string, narrowLog func(*os.File) error) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("%s is not a regular file, and closing it failed: %w", path, err)
+		}
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		if err := narrowLog(f); err != nil {
+			if perm&0077 == 0 {
+				// Narrower than 0600 already: nobody else can read it.
+				return f, nil
+			}
+			if cerr := f.Close(); cerr != nil {
+				return nil, fmt.Errorf("%s cannot be restricted to its owner (%v), and closing it failed: %w", path, err, cerr)
+			}
+			return nil, fmt.Errorf("%s is readable by others and cannot be restricted to its owner: %w", path, err)
+		}
+	}
+	return f, nil
+}
+
+// agiInput returns stdin as a pollable file, so that the AGI channel can bound
+// its wait for a reply and a termination can interrupt it. Asterisk hands the
+// process a blocking pipe; switching its read end to non-blocking mode affects
+// this process alone. Where that fails, stdin is read as before.
+func agiInput() *os.File {
+	if err := syscall.SetNonblock(int(os.Stdin.Fd()), true); err != nil {
+		return os.Stdin
+	}
+	return os.NewFile(os.Stdin.Fd(), "/dev/stdin")
+}
+
+// lifetime holds the two lifetimes of a call process. live ends at the
+// hangup, reported by SIGHUP (AGISIGHUP=yes) or by termination; it bounds the
+// voice part of the call. all ends only at termination (SIGTERM, SIGINT) and
+// bounds the post-call work as well.
+type lifetime struct {
+	live context.Context
+	all  context.Context
+}
+
+// hangupReplyGrace is how long a reply may still take after SIGHUP.
+var hangupReplyGrace = 5 * time.Second
+
+// watchSignals turns the process signals into the call's lifetimes. SIGPIPE is
+// caught so that a write to a closed stdout returns EPIPE to the AGI channel
+// instead of killing the process before its cleanup and report: Go kills a
+// program on a broken stdout unless the signal is handled.
+func watchSignals(ch *agi.Channel, logger *log.Logger) (lifetime, func()) {
+	all, terminate := context.WithCancel(context.Background())
+	live, hangup := context.WithCancel(all)
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, syscall.SIGPIPE, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case s := <-signals:
+				switch s {
+				case syscall.SIGPIPE:
+					// The failed write reports it; nothing to do here.
+				case syscall.SIGHUP:
+					logger.Println("SIGHUP: the caller hung up")
+					hangup()
+					// A RECORD FILE in progress gets its final reply at
+					// once; one that never comes must not hold the report
+					// for the length of the recording.
+					ch.Hurry(hangupReplyGrace)
+				default:
+					logger.Printf("%v: terminating the call", s)
+					terminate()
+					// A command waiting for its reply is released now; the
+					// channel then counts as gone and every stage returns.
+					ch.Interrupt()
+				}
+			}
+		}
+	}()
+	return lifetime{live: live, all: all}, func() {
+		signal.Stop(signals)
+		close(done)
+		terminate()
+	}
+}
+
+// runCall builds the call's providers and runs it: the voice part, then the
+// hangup, then the post-call report.
+func runCall(life lifetime, cfg *config.Config, logger *log.Logger, ch *agi.Channel) {
+	varsErr := ch.ReadVars()
 	call := newCallDiagnostics(logger, ch.Vars["agi_uniqueid"])
-	defer call.finish(ch)
+	if varsErr != nil {
+		call.reason = "agi_error"
+		logger.Printf("ERROR AGI environment: %v", varsErr)
+		call.finish(ch)
+		return
+	}
 	logger.Printf("AGI started, channel=%s callerid=%s tts=%s stt=%s",
 		ch.Vars["agi_channel"], ch.Vars["agi_callerid"], cfg.TTSEngine, cfg.STTEngine)
 
-	sess := session.New(cfg.HistoryDir, logger)
-	if !cfg.LogUtterances {
-		var err error
-		sess, err = session.NewPrivate(cfg.HistoryDir, logger)
-		if err != nil {
-			call.reason = "session_error"
-			logger.Printf("ERROR starting private session: %v", err)
-			return
-		}
+	// The configuration is checked before the call is answered: a call that
+	// cannot work rings out instead of being answered into silence, and a
+	// typo never routes audio to a provider nobody chose.
+	prompts, err := checkedPrompts(cfg)
+	if err != nil {
+		call.reason = "config_error"
+		logger.Printf("ERROR configuration: %v", err)
+		call.finish(ch)
+		return
+	}
+	sess, err := session.New(cfg.HistoryDir, logger)
+	if err != nil {
+		call.reason = "session_error"
+		logger.Printf("ERROR starting the session: %v", err)
+		call.finish(ch)
+		return
 	}
 	defer sess.Cleanup()
 	if !cfg.LogUtterances {
@@ -138,31 +298,51 @@ func runCall(cfg *config.Config, logger *log.Logger, input io.Reader, output io.
 		cfg.LLMSummaryEngine, effectiveModel(cfg.LLMSummaryEngine, cfg.LLMSummaryModel, cfg.ClaudeModel),
 		fallbackSuffix(cfg.LLMSummaryFallbackModels))
 
-	// System prompts are loaded from files shipped with the app (not from
-	// server-side Claude skills), with YAML frontmatter stripped.
-	tutorPrompt := loadPrompt(cfg.SkillFile, logger)
-	var summaryPrompt string
-	if cfg.SummaryEnabled {
-		summaryPrompt = loadPrompt(cfg.SummarySkillFile, logger)
-	}
-	if cfg.ProfileID != "german" && (tutorPrompt == "" || (cfg.SummaryEnabled && summaryPrompt == "")) {
-		call.reason = "prompt_error"
-		logger.Println("ERROR named profile prompt is missing or empty")
-		return
-	}
+	// System prompts come from files shipped with the app (not from
+	// server-side Claude skills), with YAML frontmatter stripped; checkedPrompts
+	// has read and checked them before the call was answered.
+	summarizer := newSummarizer(cfg, prompts.summary, logger)
 
-	summarizer := newSummarizer(cfg, summaryPrompt, logger)
-	defer func() {
-		// Record the actual exit before a potentially slow post-call report.
-		call.finish(ch)
-		if summarizer != nil {
-			if err := summarizer.Run(sess.ReadHistory()); err != nil {
-				logger.Printf("ERROR generating summary: %v", err)
-			}
-		}
-	}()
+	transcriber := stt.New(cfg.STTEngine, sttConfig(cfg), logger)
+	voice, dialect := tts.Open(cfg.TTSEngine, ttsConfig(cfg, sess, ch.Vars["agi_uniqueid"]), logger)
+	// The tutor writes the expression tags itself, so the vocabulary of the
+	// voice that will read the reply is appended to its system prompt. Which
+	// vocabulary that is depends on the TTS model, and the model is a vault
+	// setting: the prompt has to follow it instead of naming one set of tags.
+	if dialect.Supported() {
+		logger.Printf("TTS style tags: %s dialect", dialect.Name)
+		prompts.tutor += "\n\n" + dialect.GuideFor(cfg.Language)
+	} else {
+		logger.Printf("TTS style tags: none, %s speaks plain text", cfg.TTSEngine)
+	}
+	dialog := llm.NewConversationForLanguage(llm.New(dialogSpec(cfg), logger), prompts.tutor, cfg.Language)
 
-	transcriber := stt.New(cfg.STTEngine, stt.Config{
+	c := &conversation{
+		ch: ch, sess: sess, cfg: cfg, logger: logger, call: call, life: life,
+		transcriber: transcriber, voice: voice, dialog: dialog,
+	}
+	c.complete(pickTheme(cfg, logger), summarizer)
+}
+
+// pickTheme returns the greeting prompt, built around a random theme when the
+// profile has a themes file.
+func pickTheme(cfg *config.Config, logger *log.Logger) string {
+	if cfg.ThemesFile == "" {
+		return cfg.GreetingPrompt
+	}
+	t, err := theme.RandomTheme(cfg.ThemesFile)
+	if err != nil {
+		logger.Printf("WARN loading theme: %v, using default prompt", err)
+		return cfg.GreetingPrompt
+	}
+	if cfg.LogUtterances {
+		logger.Printf("Selected theme: %s", t)
+	}
+	return strings.ReplaceAll(cfg.ThemePrompt, "{theme}", t)
+}
+
+func sttConfig(cfg *config.Config) stt.Config {
+	return stt.Config{
 		Language:           cfg.STTLanguage,
 		GroqAPIKey:         cfg.GroqAPIKey,
 		PolzaAPIKey:        cfg.PolzaAPIKey,
@@ -176,8 +356,11 @@ func runCall(cfg *config.Config, logger *log.Logger, input io.Reader, output io.
 		CustomSTTTimeout:   cfg.CustomSTTTimeout,
 		FallbackEngine:     cfg.STTFallbackEngine,
 		FallbackTimeout:    cfg.STTFallbackTimeout,
-	}, logger)
-	synthesizer, voice := tts.Open(cfg.TTSEngine, tts.Config{
+	}
+}
+
+func ttsConfig(cfg *config.Config, sess *session.Session, callID string) tts.Config {
+	return tts.Config{
 		SessionID:           sess.ID,
 		TempDir:             sess.TempDir,
 		ElevenAPIKey:        cfg.ElevenAPIKey,
@@ -202,296 +385,133 @@ func runCall(cfg *config.Config, logger *log.Logger, input io.Reader, output io.
 		YandexTTSRole:       cfg.YandexTTSRole,
 		StyleTags:           cfg.TTSStyleTags,
 		LogUtterances:       cfg.LogUtterances,
-		CallID:              ch.Vars["agi_uniqueid"],
+		CallID:              callID,
 		CustomURL:           cfg.CustomTTSURL,
 		CustomToken:         cfg.CustomTTSToken,
 		CustomVoice:         cfg.CustomTTSVoice,
 		CustomLanguage:      cfg.CustomTTSLanguage,
 		FallbackEngine:      cfg.TTSFallbackEngine,
-	}, logger)
-	// Deferred after the summarizer, so it runs first: the call's place on the
-	// TTS server is given back at the hangup, not after the post-call report.
-	defer synthesizer.Close()
-	// The tutor writes the expression tags itself, so the vocabulary of the
-	// voice that will read the reply is appended to its system prompt. Which
-	// vocabulary that is depends on the TTS model, and the model is a vault
-	// setting: the prompt has to follow it instead of naming one set of tags.
-	if voice.Supported() {
-		logger.Printf("TTS style tags: %s dialect", voice.Name)
-		tutorPrompt = tutorPrompt + "\n\n" + voice.GuideFor(cfg.Language)
-	} else {
-		logger.Printf("TTS style tags: none, %s speaks plain text", cfg.TTSEngine)
-	}
-	dialogProvider := llm.New(dialogSpec(cfg), logger)
-	dialog := llm.NewConversationForLanguage(dialogProvider, tutorPrompt, cfg.Language)
-
-	call.stage = "answer"
-	ch.Cmd("ANSWER")
-	if !ch.IsAlive() {
-		return
-	}
-
-	// Play music while generating greeting
-	call.stage = "greeting_hold"
-	ch.Cmd("EXEC StartMusicOnHold " + mohClass)
-	if !ch.IsAlive() {
-		return
-	}
-
-	themePrompt := cfg.GreetingPrompt
-	if cfg.ThemesFile != "" {
-		if t, err := theme.RandomTheme(cfg.ThemesFile); err != nil {
-			logger.Printf("WARN loading theme: %v, using default prompt", err)
-		} else {
-			if cfg.LogUtterances {
-				logger.Printf("Selected theme: %s", t)
-			}
-			themePrompt = strings.ReplaceAll(cfg.ThemePrompt, "{theme}", t)
-		}
-	}
-
-	logger.Println("Generating initial greeting...")
-	call.stage = "greeting_llm"
-	greeting, err := dialog.Call("", themePrompt)
-	if err != nil {
-		call.reason = "greeting_llm_error"
-		logger.Printf("ERROR initial LLM call: %v", err)
-		// The caller is on hold music waiting to be greeted. Dropping the call
-		// here used to leave them listening to silence with no idea why; playTTS
-		// stops the music and speaks, so they at least hear that to call later.
-		call.stage = "outage_playback"
-		playTTS(ch, sess, synthesizer, cfg.OutageLine, logger)
-		return
-	}
-	if cfg.GreetingNotice != "" {
-		greeting = cfg.GreetingNotice + " " + greeting
-	}
-	if cfg.LogUtterances {
-		logger.Printf("Greeting: %s", greeting)
-	}
-
-	if !ch.IsAlive() {
-		return
-	}
-
-	// Music keeps playing — playTTS stops it once the audio is synthesized.
-	writePreparedReply(sess, cfg.HistoryRole, greeting)
-	call.stage = "greeting_playback"
-	if !playTTS(ch, sess, synthesizer, greeting, logger) {
-		return
-	}
-
-	// Conversation loop. consecutiveErrors bounds a provider outage: without it
-	// a model that keeps failing turns the call into a silent spin — record
-	// nothing, transcribe noise, fail, repeat (2026-08-19).
-	consecutiveErrors := 0
-	for turn := 0; turn < maxTurns; turn++ {
-		call.startTurn(turn + 1)
-		logger.Printf("--- Turn %d ---", turn+1)
-
-		recFile := filepath.Join(sess.TempDir, fmt.Sprintf("user_%s_%d", sess.ID, turn))
-		sess.AddTempFiles(recFile + ".wav")
-
-		resp := ch.Cmd(fmt.Sprintf("RECORD FILE %s wav \"#\" %d 0 s=%d", recFile, cfg.MaxRecordSeconds*1000, silenceSec))
-		res, _ := agi.Result(resp)
-		if !ch.IsAlive() || res == -1 {
-			if ch.IsAlive() {
-				call.reason = "record_failed"
-			}
-			logger.Println("Hangup during recording")
-			call.hangupRequested = ch.IsAlive()
-			call.finish(ch)
-			captureFinalUtterance(recFile+".wav", resp, cfg, transcriber, sess, logger)
-			break
-		}
-
-		wavPath := recFile + ".wav"
-		if _, err := os.Stat(wavPath); os.IsNotExist(err) {
-			logger.Println("No recording file")
-			continue
-		}
-
-		// Start "thinking" music the moment the user stops talking. It masks
-		// the latency of STT + LLM + TTS and is stopped inside playTTS, once
-		// the reply audio is ready and about to be streamed.
-		call.stage = "thinking_hold"
-		ch.Cmd("EXEC StartMusicOnHold " + mohClass)
-		if !ch.IsAlive() {
-			call.finish(ch)
-			captureFinalUtterance(wavPath, resp, cfg, transcriber, sess, logger)
-			break
-		}
-
-		// Skip the STT round trip when the recording holds no speech: on a
-		// silent line the engine invents short phrases ("다섯", "Jeg heter") and
-		// each invention used to become a real conversation turn.
-		if n, ok := agi.Endpos(resp); ok && n < minSpeechSamples {
-			logger.Printf("Recording holds only %.1fs of speech, treating as silence", speechSeconds(n))
-			call.stage = "silence_prompt"
-			if !promptForSpeech(ch, sess, synthesizer, dialog, cfg, logger) {
-				break
-			}
-			continue
-		}
-
-		call.stage = "stt"
-		userText, err := transcriber.Transcribe(wavPath)
-		if err != nil {
-			logger.Printf("ERROR transcribing: %v", err)
-			call.stage = "stt_fallback_playback"
-			if !playTTS(ch, sess, synthesizer, cfg.GlitchLine, logger) {
-				break
-			}
-			continue
-		}
-		userText = strings.TrimSpace(userText)
-		if userText == "" || !hasSpeechScript(userText, cfg.Language) {
-			if cfg.LogUtterances {
-				logger.Printf("No usable transcription (%q), asking the caller to speak", userText)
-			} else {
-				logger.Println("No usable transcription, asking the caller to speak")
-			}
-			call.stage = "silence_prompt"
-			if !promptForSpeech(ch, sess, synthesizer, dialog, cfg, logger) {
-				break
-			}
-			continue
-		}
-		if cfg.LogUtterances {
-			logger.Printf("User said: %s", userText)
-		}
-
-		sess.WriteHistory("User", userText)
-
-		history := sess.ReadHistory()
-		call.stage = "dialog_llm"
-		response, err := dialog.Call(history, userText)
-		if err != nil {
-			consecutiveErrors++
-			logger.Printf("ERROR dialog LLM (%d in a row): %v", consecutiveErrors, err)
-			// Say something either way — stopping the music and recording again
-			// is what made the failure feel like a frozen call.
-			if consecutiveErrors >= maxConsecutiveErrors {
-				call.reason = "dialog_errors"
-				logger.Printf("Giving up after %d failed turns in a row", consecutiveErrors)
-				call.stage = "outage_playback"
-				playTTS(ch, sess, synthesizer, cfg.OutageLine, logger)
-				break
-			}
-			call.stage = "dialog_fallback_playback"
-			if !playTTS(ch, sess, synthesizer, cfg.GlitchLine, logger) {
-				break
-			}
-			continue
-		}
-		consecutiveErrors = 0
-		if cfg.LogUtterances {
-			logger.Printf("%s: %s", cfg.HistoryRole, response)
-		}
-
-		if !ch.IsAlive() {
-			break
-		}
-
-		writePreparedReply(sess, cfg.HistoryRole, response)
-		call.stage = "reply_playback"
-		if !playTTS(ch, sess, synthesizer, response, logger) {
-			break
-		}
-	}
-
-	logger.Println("Session ending")
-	if call.reason == "unexpected_exit" && ch.IsAlive() {
-		call.reason = "turn_limit"
-	}
-	call.hangupRequested = ch.IsAlive()
-	call.finish(ch)
-	if ch.IsAlive() {
-		ch.Cmd("HANGUP")
 	}
 }
 
-func validateProfile(cfg *config.Config) error {
-	paths := []string{cfg.SkillFile}
+// soundName admits the Asterisk sound names FAILURE_SOUND may hold: AGI splits
+// its arguments on whitespace and quotes.
+var soundName = regexp.MustCompile(`^[A-Za-z0-9_/+-]+$`)
+
+// historyDir admits the directories the recordings can live under: their
+// paths go into AGI commands, which cannot quote.
+var historyDir = regexp.MustCompile(`^[A-Za-z0-9._/+:-]*$`)
+
+// checkConfig is the one validation of a profile, run by --check-profile and
+// again before a call is answered: engine names after inheritance, the task
+// each engine may serve, the prompts, and the values that end up in AGI
+// commands. Errors name keys and engines, never values that could be secret.
+func checkConfig(cfg *config.Config) error {
+	_, err := checkedPrompts(cfg)
+	return err
+}
+
+// checkedPrompts runs every check of checkConfig and returns the profile's
+// prompts, so that a call reads its prompt files once.
+func checkedPrompts(cfg *config.Config) (prompts, error) {
+	var problems []string
+	add := func(format string, args ...interface{}) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	if !stt.KnownEngine(cfg.STTEngine) {
+		add("unknown STT_ENGINE")
+	}
+	if !stt.KnownEngine(cfg.STTFallbackEngine) {
+		add("unknown STT_FALLBACK_ENGINE")
+	}
+	if !tts.KnownEngine(cfg.TTSEngine) {
+		add("unknown TTS_ENGINE")
+	}
+	if !tts.KnownFallbackEngine(cfg.TTSFallbackEngine) {
+		add("unknown TTS_FALLBACK_ENGINE (a file engine or empty)")
+	}
+	if !tts.KnownStyleTags(cfg.TTSStyleTags) {
+		add("unknown TTS_STYLE_TAGS")
+	}
+	for key, engine := range map[string]string{"LLM_ENGINE": cfg.LLMEngine, "LLM_DIALOG_ENGINE": cfg.LLMDialogEngine, "LLM_SUMMARY_ENGINE": cfg.LLMSummaryEngine} {
+		if !llm.KnownEngine(engine) {
+			add("unknown %s", key)
+		}
+	}
+	if cfg.SummaryEnabled && cfg.LLMSummaryEngine == llm.EngineOpenAI {
+		add("LLM_SUMMARY_ENGINE resolves to openai, which serves the dialog only")
+	}
+	if cfg.FailureSound != "" && !soundName.MatchString(cfg.FailureSound) {
+		add("FAILURE_SOUND must be an Asterisk sound name without spaces, quotes or extension")
+	}
+	dir := cfg.HistoryDir
+	if dir == "" {
+		dir = os.TempDir() // where the session directory goes without one
+	}
+	if !historyDir.MatchString(dir) {
+		add("HISTORY_DIR (or TMPDIR without it) must not contain spaces, quotes or commas")
+	}
+	p, err := loadPrompts(cfg)
+	if err != nil {
+		add("%v", err)
+	}
+	if len(problems) > 0 {
+		return prompts{}, errors.New(strings.Join(problems, "; "))
+	}
+	return p, nil
+}
+
+func reportEngine(cfg *config.Config) string {
+	if !cfg.SummaryEnabled {
+		return "off"
+	}
+	return cfg.LLMSummaryEngine
+}
+
+func sttName(engine string) string {
+	if engine == "" {
+		return "groq"
+	}
+	return engine
+}
+
+func ttsName(engine string) string {
+	if engine == "" {
+		return "piper"
+	}
+	return engine
+}
+
+// prompts are the system prompts of the profile, frontmatter stripped.
+type prompts struct{ tutor, summary string }
+
+// loadPrompts reads the prompt files of the profile: the tutor's always, the
+// report's when the report is on. Each must hold a prompt.
+func loadPrompts(cfg *config.Config) (prompts, error) {
+	var p prompts
+	var err error
+	if p.tutor, err = readPrompt("SKILL_FILE", cfg.SkillFile); err != nil {
+		return p, err
+	}
 	if cfg.SummaryEnabled {
-		paths = append(paths, cfg.SummarySkillFile)
-	}
-	for _, path := range paths {
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(skill.ExtractContent(string(content))) == "" {
-			return fmt.Errorf("empty prompt file")
+		if p.summary, err = readPrompt("SUMMARY_SKILL_FILE", cfg.SummarySkillFile); err != nil {
+			return p, err
 		}
 	}
-	return nil
+	return p, nil
 }
 
-// A hangup still leaves the final recording available. Capture it for the
-// written report without issuing more commands or generating a spoken reply.
-func captureFinalUtterance(path, reply string, cfg *config.Config, transcriber stt.Transcriber, sess *session.Session, logger *log.Logger) {
-	if cfg.SummaryMode != "transcript_advice" {
-		return
+func readPrompt(key, path string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("%s is not set", key)
 	}
-	if n, ok := agi.Endpos(reply); ok {
-		if n < minSpeechSamples {
-			return
-		}
-	} else if wavSamples(path) < minSpeechSamples {
-		return
-	}
-	text, err := transcriber.Transcribe(path)
+	content, err := os.ReadFile(path)
 	if err != nil {
-		logger.Printf("ERROR transcribing final recording: %v", err)
-		return
+		return "", fmt.Errorf("%s: %w", key, err)
 	}
-	text = strings.TrimSpace(text)
-	if text != "" && hasSpeechScript(text, cfg.Language) {
-		sess.WriteHistory("User", text)
+	text := skill.ExtractContent(string(content))
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("%s holds no prompt", key)
 	}
-}
-
-// WAV chunk headers give us a silence-duration guard even when a hangup leaves
-// no RECORD response/endpos. Asterisk produces 8kHz mono signed 16-bit PCM.
-func wavSamples(path string) int {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
-	var header [12]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:4]) != "RIFF" || string(header[8:]) != "WAVE" {
-		return 0
-	}
-	for {
-		var chunk [8]byte
-		if _, err := io.ReadFull(f, chunk[:]); err != nil {
-			return 0
-		}
-		size := int64(binary.LittleEndian.Uint32(chunk[4:]))
-		if string(chunk[:4]) == "data" {
-			position, _ := f.Seek(0, io.SeekCurrent)
-			info, err := f.Stat()
-			if err != nil {
-				return 0
-			}
-			available := info.Size() - position
-			if size > available {
-				size = available
-			}
-			return int(size / 2)
-		}
-		if _, err := f.Seek(size+size%2, io.SeekCurrent); err != nil {
-			return 0
-		}
-	}
-}
-
-func writePreparedReply(sess *session.Session, role, text string) {
-	if sess.SpokenRole == "" {
-		sess.WriteHistory(role, tts.PlainText(text))
-	}
+	return text, nil
 }
 
 func selectedProfile(args []string) (string, error) {
@@ -555,7 +575,7 @@ func summarySpec(cfg *config.Config) llm.Spec {
 	s.MaxTokens = cfg.LLMSummaryMaxTokens
 	s.FallbackModels = cfg.LLMSummaryFallbackModels
 	s.Retry = withAttempts(summaryRetry, cfg.LLMSummaryRetries)
-	if s.Engine == llm.EngineCodex {
+	if s.Engine == llm.EngineCodex || s.Engine == llm.EngineClaude {
 		// A full translated dialog and analysis can exceed the HTTP deadline.
 		// The caller has already hung up, so allow the CLI time to finish.
 		s.Retry.Timeout = 10 * time.Minute
@@ -578,36 +598,6 @@ func fallbackSuffix(models []string) string {
 	return " (fallback: " + strings.Join(models, ", ") + ")"
 }
 
-// speechSeconds converts an endpos sample count into seconds.
-func speechSeconds(samples int) float64 {
-	return float64(samples) / recordSampleRate
-}
-
-// hasSpeechScript keeps the line-noise guard while admitting Cyrillic for a
-// Russian profile. Punctuation or speech in unrelated scripts is discarded.
-func hasSpeechScript(s, language string) bool {
-	for _, r := range s {
-		if (language == "ru" && unicode.Is(unicode.Cyrillic, r)) || (language != "ru" && unicode.Is(unicode.Latin, r)) {
-			return true
-		}
-	}
-	return false
-}
-
-// promptForSpeech asks the caller to say something. The wording normally comes
-// from the tutor model so it fits the conversation; a fixed line stands in when
-// the model is unavailable, since silence is exactly what this branch exists to
-// avoid. Hold music is expected to be running — playTTS stops it.
-func promptForSpeech(ch *agi.Channel, sess *session.Session, synth tts.Speaker, dialog *llm.Conversation, cfg *config.Config, logger *log.Logger) bool {
-	line, err := dialog.Call(sess.ReadHistory(), cfg.SilencePrompt)
-	if err != nil || strings.TrimSpace(line) == "" {
-		logger.Printf("WARN nudge unavailable (%v), using the fixed line", err)
-		line = cfg.SilenceLine
-	}
-	writePreparedReply(sess, cfg.HistoryRole, line)
-	return playTTS(ch, sess, synth, line, logger)
-}
-
 // effectiveModel names the model a task will actually run on: the claude
 // backend takes its model from CLAUDE_MODEL and ignores the per-task ids.
 func effectiveModel(engine, model, claudeModel string) string {
@@ -615,74 +605,4 @@ func effectiveModel(engine, model, claudeModel string) string {
 		return claudeModel
 	}
 	return model
-}
-
-// loadPrompt reads a system-prompt file and strips its YAML frontmatter.
-func loadPrompt(path string, logger *log.Logger) string {
-	if path == "" {
-		logger.Println("WARN: prompt file path is empty")
-		return ""
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		logger.Printf("WARN: cannot read prompt file %s: %v", path, err)
-		return ""
-	}
-	return skill.ExtractContent(string(raw))
-}
-
-// playTTS synthesizes the reply and streams it to the caller. Hold music is
-// expected to be running on entry: TTS is a network round trip, so the music
-// is stopped only once the first audio is ready — otherwise the caller sits in
-// silence for the whole synthesis. The stop is unconditional so the music never
-// survives a synthesis failure.
-//
-// A reply that breaks off while it plays (only a streaming engine can do that)
-// is spoken again from the start, with hold music over the new request: the
-// caller hears a repeat rather than half an answer. The first repeat uses the
-// same voice; after a second break the Voice hands the reply to its fallback.
-func playTTS(ch *agi.Channel, sess *session.Session, synth tts.Speaker, text string, logger *log.Logger) bool {
-	for attempt := 1; ; attempt++ {
-		audio, err := synth.Speak(text)
-		ch.Cmd("EXEC StopMusicOnHold")
-		if err != nil {
-			sess.AddTempFiles(audio.Files()...)
-			logger.Printf("ERROR synthesizing: %v", err)
-			return ch.IsAlive()
-		}
-		heard, err := playAudio(ch, audio)
-		sess.AddTempFiles(audio.Files()...)
-		if err != nil && ch.IsAlive() {
-			if attempt < 3 {
-				logger.Printf("WARN TTS reply broke off during playback (%v), repeating it", err)
-				ch.Cmd("EXEC StartMusicOnHold " + mohClass)
-				continue
-			}
-			logger.Printf("ERROR TTS reply broke off during playback again: %v", err)
-		}
-		if heard && sess.SpokenRole != "" {
-			sess.WriteHistory(sess.SpokenRole, tts.PlainText(text))
-		}
-		return ch.IsAlive()
-	}
-}
-
-// playAudio plays every piece of a reply in order and reports whether the
-// caller heard all of it. The error belongs to a reply that broke off.
-func playAudio(ch *agi.Channel, audio tts.Audio) (bool, error) {
-	for {
-		path, err := audio.Next()
-		if path == "" {
-			return err == nil, err
-		}
-		if !ch.IsAlive() {
-			audio.Stop()
-			return false, nil
-		}
-		reply := ch.PlayAudio(path)
-		if result, ok := agi.Result(reply); !ch.IsAlive() || !ok || result < 0 {
-			audio.Stop()
-			return false, nil
-		}
-	}
 }

@@ -2,6 +2,7 @@ package stt
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -38,7 +39,7 @@ func TestEmptyPrimaryTranscriptDoesNotCallFallback(t *testing.T) {
 	primary := &stubTranscriber{text: ""}
 	secondary := &stubTranscriber{text: "invented"}
 	f := fallbackTranscriber{primary: primary, fallback: secondary, primaryName: "Custom", fallbackName: "OpenRouter", logger: log.New(io.Discard, "", 0)}
-	text, err := f.Transcribe("unused")
+	text, err := f.Transcribe(context.Background(), "unused")
 	if err != nil || text != "" || secondary.calls != 0 {
 		t.Fatalf("empty result reached hosted fallback: %q %v calls=%d", text, err, secondary.calls)
 	}
@@ -50,7 +51,10 @@ type stubTranscriber struct {
 	calls int
 }
 
-func (s *stubTranscriber) Transcribe(string) (string, error) { s.calls++; return s.text, s.err }
+func (s *stubTranscriber) Transcribe(context.Context, string) (string, error) {
+	s.calls++
+	return s.text, s.err
+}
 
 func TestPrivateFallbackLogNamesActualAnsweringEngine(t *testing.T) {
 	var out bytes.Buffer
@@ -61,7 +65,7 @@ func TestPrivateFallbackLogNamesActualAnsweringEngine(t *testing.T) {
 		primaryName: "Custom", fallbackName: "OpenRouter",
 		logger: log.New(diaglog.Writer{Output: &out, ProfileID: "support"}, "", 0),
 	}
-	got, err := f.Transcribe("unused")
+	got, err := f.Transcribe(context.Background(), "unused")
 	if err != nil || got != "личное" {
 		t.Fatalf("fallback failed: %q %v", got, err)
 	}
@@ -81,9 +85,18 @@ func TestMultipartLanguage(t *testing.T) {
 	}
 	for _, lang := range []string{"de", "ru", "auto"} {
 		spec := customSpec(Config{CustomSTTLanguage: lang})
-		body, _, err := buildForm(wav, spec)
+		f, err := buildForm(wav, spec)
 		if err != nil {
 			t.Fatal(err)
+		}
+		r, err := f.open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(r)
+		_ = r.Close()
+		if err != nil || int64(len(body)) != f.length() {
+			t.Fatalf("body of %d bytes, declared %d: %v", len(body), f.length(), err)
 		}
 		hasLanguage := bytes.Contains(body, []byte(`name="language"`))
 		if hasLanguage != (lang != "auto") {

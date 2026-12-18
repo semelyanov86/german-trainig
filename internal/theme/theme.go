@@ -1,7 +1,6 @@
 package theme
 
 import (
-	"bufio"
 	"fmt"
 	"math/rand"
 	"os"
@@ -10,22 +9,15 @@ import (
 )
 
 func RandomTheme(path string) (string, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("open themes file %s: %w", path, err)
+		return "", fmt.Errorf("read themes file %s: %w", path, err)
 	}
-	defer f.Close()
-
 	var themes []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line != "" {
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
 			themes = append(themes, line)
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return "", fmt.Errorf("read themes file: %w", err)
 	}
 	if len(themes) == 0 {
 		return "", fmt.Errorf("no themes found in %s", path)

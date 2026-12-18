@@ -15,7 +15,16 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"german-trainer/internal/httpx"
 )
+
+// maxReplyBytes bounds a transcription reply. Seven minutes of speech is a few
+// kilobytes of text; a reply near this size is not a transcript.
+const maxReplyBytes = 1 << 20
+
+// maxErrorBody bounds how much of an error reply is read for its message.
+const maxErrorBody = 64 << 10
 
 // sttSpec describes one OpenAI-compatible audio/transcriptions endpoint. Every
 // engine in this package is one of these: the hosted ones (groq, polza,
@@ -34,6 +43,8 @@ type sttSpec struct {
 	// model chain behind it, and an engine serving as *fallback* must fail fast
 	// rather than add its own retries to a turn that is already late.
 	retryOnce bool
+	// unknown holds an STT_ENGINE value no engine answers to.
+	unknown string
 }
 
 // defaultTimeout outlives the self-hosted server's own 25s cut-off on purpose:
@@ -63,13 +74,13 @@ func newHTTPTranscriber(spec sttSpec, logger *log.Logger) *httpTranscriber {
 		// A zero timeout would mean "wait forever" to the deadline below.
 		spec.timeout = defaultTimeout
 	}
-	return &httpTranscriber{spec: spec, client: &http.Client{}, logger: logger}
+	return &httpTranscriber{spec: spec, client: httpx.NewClient(), logger: logger}
 }
 
-func (t *httpTranscriber) Transcribe(wavPath string) (string, error) {
+func (t *httpTranscriber) Transcribe(ctx context.Context, wavPath string) (string, error) {
 	start := time.Now()
 
-	body, contentType, err := buildForm(wavPath, t.spec)
+	form, err := buildForm(wavPath, t.spec)
 	if err != nil {
 		return "", err
 	}
@@ -78,14 +89,20 @@ func (t *httpTranscriber) Transcribe(wavPath string) (string, error) {
 	// failure followed by a hanging retry must not cost two full timeouts before
 	// the fallback engine gets its turn, because the caller is listening to hold
 	// music throughout.
-	ctx, cancel := context.WithTimeout(context.Background(), t.spec.timeout)
+	ctx, cancel := context.WithTimeout(ctx, t.spec.timeout)
 	defer cancel()
 
-	text, err := t.attempt(ctx, body, contentType)
-	if err != nil && t.spec.retryOnce && retriable(err) {
+	text, err := t.attempt(ctx, form)
+	if err != nil && t.spec.retryOnce && retriable(err) && ctx.Err() == nil {
 		t.logger.Printf("WARN %s STT attempt failed (%v), retrying in %v", t.spec.name, err, retryDelay)
-		time.Sleep(retryDelay)
-		text, err = t.attempt(ctx, body, contentType)
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("%s stt cancelled before its retry: %w", strings.ToLower(t.spec.name), ctx.Err())
+		case <-timer.C:
+		}
+		text, err = t.attempt(ctx, form)
 	}
 	if err != nil {
 		return "", err
@@ -106,14 +123,21 @@ func (t *httpTranscriber) Transcribe(wavPath string) (string, error) {
 }
 
 // attempt performs one round trip and returns the normalized transcript.
-func (t *httpTranscriber) attempt(ctx context.Context, body []byte, contentType string) (string, error) {
+func (t *httpTranscriber) attempt(ctx context.Context, form *form) (string, error) {
 	engine := strings.ToLower(t.spec.name)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", t.spec.endpoint, bytes.NewReader(body))
+	body, err := form.open()
 	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
+		return "", err
 	}
-	req.Header.Set("Content-Type", contentType)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.spec.endpoint, body)
+	if err != nil {
+		httpx.Close(body)
+		return "", fmt.Errorf("create request: %w", httpx.StripURL(err))
+	}
+	req.ContentLength = form.length()
+	req.GetBody = func() (io.ReadCloser, error) { return form.open() }
+	req.Header.Set("Content-Type", form.contentType)
 	// An empty key means the endpoint wants no authorization at all (a local
 	// service); sending "Bearer " with nothing after it would fail instead.
 	if t.spec.apiKey != "" {
@@ -122,16 +146,19 @@ func (t *httpTranscriber) attempt(ctx context.Context, body []byte, contentType 
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return "", &transportError{engine: engine, err: err}
+		return "", &transportError{engine: engine, err: httpx.StripURL(err)}
 	}
-	defer resp.Body.Close()
+	defer httpx.Close(resp.Body)
 
-	respBody, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		// The status decides between retry, fallback and failure; a body
+		// that breaks off only costs the message.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		return "", &sttError{engine: engine, status: resp.StatusCode, message: errorMessage(raw)}
+	}
+	respBody, err := httpx.ReadLimited(resp.Body, maxReplyBytes)
 	if err != nil {
 		return "", &transportError{engine: engine, err: err}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", &sttError{engine: engine, status: resp.StatusCode, message: errorMessage(respBody)}
 	}
 
 	// A *pointer*, so that a present-but-empty "text" (the server reporting "no
@@ -146,7 +173,7 @@ func (t *httpTranscriber) attempt(ctx context.Context, body []byte, contentType 
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		// The body goes into the message: a wrong URL answering 200 with an HTML
 		// page is otherwise reported only as "invalid character '<'".
-		return "", fmt.Errorf("%s stt: cannot parse reply (%v): %s", engine, err, truncate(strings.TrimSpace(string(respBody))))
+		return "", &replyError{engine: engine, err: err, body: httpx.Excerpt(string(respBody), maxErrorExcerpt)}
 	}
 	if result.Text == nil {
 		return "", fmt.Errorf("%s stt: HTTP 200 without a \"text\" field: %s", engine, errorMessage(respBody))
@@ -154,44 +181,86 @@ func (t *httpTranscriber) attempt(ctx context.Context, body []byte, contentType 
 	return normalize(*result.Text), nil
 }
 
-// buildForm renders the multipart body once, so the retry can send the same
-// bytes: a sent request has already consumed its body, and re-reading the file
-// would only be slower.
-func buildForm(wavPath string, spec sttSpec) ([]byte, string, error) {
-	file, err := os.Open(wavPath)
-	if err != nil {
-		return nil, "", fmt.Errorf("open audio: %w", err)
-	}
-	defer file.Close()
+// replyError is a 200 reply that is not a transcript.
+type replyError struct {
+	engine string
+	err    error
+	body   string
+}
 
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
+func (e *replyError) Error() string {
+	return fmt.Sprintf("%s stt: cannot parse reply (%v): %s", e.engine, e.err, e.body)
+}
 
-	part, err := writer.CreateFormFile("file", filepath.Base(wavPath))
+func (e *replyError) Unwrap() error { return e.err }
+
+// form is a multipart body whose audio part is read from disk while the
+// request is sent. Rendering it into memory used to copy every recording —
+// up to 7 minutes of 8 kHz audio, 6.7 MB, on the psychologist line — and the
+// fallback engine copied it again. Only the small head and tail are kept; a
+// retry reopens the file.
+type form struct {
+	head, tail  []byte
+	path        string
+	size        int64
+	contentType string
+}
+
+func buildForm(wavPath string, spec sttSpec) (*form, error) {
+	info, err := os.Stat(wavPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("create form file: %w", err)
+		return nil, fmt.Errorf("open audio: %w", err)
 	}
-	if _, err := io.Copy(part, file); err != nil {
-		return nil, "", fmt.Errorf("copy file: %w", err)
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("open audio: %s is not a regular file", filepath.Base(wavPath))
 	}
+
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if _, err := writer.CreateFormFile("file", filepath.Base(wavPath)); err != nil {
+		return nil, fmt.Errorf("create form file: %w", err)
+	}
+	head := append([]byte(nil), buf.Bytes()...)
+	buf.Reset()
 
 	// Both optional fields are omitted when unset. An endpoint that chooses its
 	// own model ignores "model" anyway, while one that requires it cannot work
 	// without it; and a wrong "language" is worse than none — the self-hosted
 	// server answers 400 to language=auto.
-	if spec.model != "" {
-		writer.WriteField("model", spec.model)
+	fields := [][2]string{{"model", spec.model}, {"language", spec.language}, {"response_format", "json"}}
+	for _, f := range fields {
+		if f[1] == "" {
+			continue
+		}
+		if err := writer.WriteField(f[0], f[1]); err != nil {
+			return nil, fmt.Errorf("write form field: %w", err)
+		}
 	}
-	if spec.language != "" {
-		writer.WriteField("language", spec.language)
-	}
-	writer.WriteField("response_format", "json")
-
 	if err := writer.Close(); err != nil {
-		return nil, "", fmt.Errorf("close form: %w", err)
+		return nil, fmt.Errorf("close form: %w", err)
 	}
-	return body.Bytes(), writer.FormDataContentType(), nil
+	return &form{head: head, tail: append([]byte(nil), buf.Bytes()...), path: wavPath, size: info.Size(), contentType: writer.FormDataContentType()}, nil
 }
+
+func (f *form) length() int64 { return int64(len(f.head)) + f.size + int64(len(f.tail)) }
+
+// open returns the body from its start. A file that changed size since
+// buildForm makes the request fail on its Content-Length rather than send a
+// part that does not match it.
+func (f *form) open() (io.ReadCloser, error) {
+	file, err := os.Open(f.path)
+	if err != nil {
+		return nil, fmt.Errorf("open audio: %w", err)
+	}
+	return formBody{Reader: io.MultiReader(bytes.NewReader(f.head), io.LimitReader(file, f.size), bytes.NewReader(f.tail)), file: file}, nil
+}
+
+type formBody struct {
+	io.Reader
+	file *os.File
+}
+
+func (b formBody) Close() error { return b.file.Close() }
 
 // transportError is a failure of the round trip itself — connection refused or
 // reset, DNS, TLS, or our own client-side timeout — as opposed to a reply the
@@ -237,8 +306,13 @@ func (e *sttError) transient() bool {
 // client-side timeout is deliberately excluded: it has already spent the whole
 // per-request budget, so the caller is served better by the fallback engine than
 // by waiting out the same timeout twice. Our own mistakes (unreadable file,
-// unparsable reply) are not retried either.
+// unparsable reply) are not retried either, and neither is a refused redirect
+// or an oversized reply: the same request gets the same answer again, after a
+// second upload of the recording.
 func retriable(err error) bool {
+	if errors.Is(err, httpx.ErrRedirect) || errors.Is(err, httpx.ErrTooLarge) {
+		return false
+	}
 	var transport *transportError
 	if errors.As(err, &transport) {
 		return !transport.timedOut()
@@ -249,6 +323,10 @@ func retriable(err error) bool {
 	}
 	return false
 }
+
+// maxErrorExcerpt bounds a provider's error text in a message: a wrong URL can
+// answer with a whole HTML page.
+const maxErrorExcerpt = 512
 
 // errorMessage pulls the human-readable part out of an error reply. The
 // self-hosted server answers {"detail":"…"} (FastAPI), the hosted engines answer
@@ -265,28 +343,17 @@ func errorMessage(body []byte) string {
 		if len(parsed.Detail) > 0 {
 			var detail string
 			if json.Unmarshal(parsed.Detail, &detail) == nil && detail != "" {
-				return detail
+				return httpx.Excerpt(detail, maxErrorExcerpt)
 			}
 			// A validation error puts a list here; its raw JSON is still the
 			// most useful thing we can show.
-			return string(parsed.Detail)
+			return httpx.Excerpt(string(parsed.Detail), maxErrorExcerpt)
 		}
 		if parsed.Error.Message != "" {
-			return parsed.Error.Message
+			return httpx.Excerpt(parsed.Error.Message, maxErrorExcerpt)
 		}
 	}
-	return truncate(strings.TrimSpace(string(body)))
-}
-
-// truncate bounds a message pasted into a log line. An endpoint answering with a
-// whole HTML page (a wrong URL, a captive proxy) would otherwise print it once
-// per turn.
-func truncate(s string) string {
-	const max = 512
-	if len(s) <= max {
-		return s
-	}
-	return s[:max] + "… (truncated)"
+	return httpx.Excerpt(string(body), maxErrorExcerpt)
 }
 
 // normalize flattens the transcript to a single line. whisper.cpp marks segment

@@ -1,6 +1,7 @@
 package summary
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -8,8 +9,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"german-trainer/internal/httpx"
 	"german-trainer/internal/llm"
 )
+
+// webhookTimeout bounds one delivery. The report is sent once: the receiver
+// posts it to a chat, and a retry after a reply that was lost on the way back
+// would post it twice.
+const webhookTimeout = 30 * time.Second
+
+var webhookClient = httpx.NewClient()
 
 type Summarizer struct {
 	provider     llm.Provider
@@ -50,14 +59,17 @@ func NewWithReportPolicy(provider llm.Provider, systemPrompt, webhookURL, webhoo
 	}
 }
 
-func (s *Summarizer) Run(historyContent string) error {
+// Run generates the report for a call's history and delivers it. A call in
+// which nobody spoke has nothing to report; a history that could not be read
+// is the caller's error to report, not an empty conversation.
+func (s *Summarizer) Run(ctx context.Context, historyContent string) error {
 	if strings.TrimSpace(historyContent) == "" {
 		s.logger.Println("Summary: empty history, skipping")
 		return nil
 	}
 
 	s.logger.Println("Summary: generating post-call analysis...")
-	report, err := s.generate(historyContent)
+	report, err := s.generate(ctx, historyContent)
 	if err != nil {
 		if s.mode != "transcript_advice" {
 			return fmt.Errorf("summary generation: %w", err)
@@ -80,12 +92,12 @@ func (s *Summarizer) Run(historyContent string) error {
 		return nil
 	}
 
-	return s.sendWebhook(report)
+	return s.sendWebhook(ctx, report)
 }
 
-func (s *Summarizer) generate(history string) (string, error) {
+func (s *Summarizer) generate(ctx context.Context, history string) (string, error) {
 	user := s.prefix + history
-	report, err := s.provider.Complete(s.systemPrompt, []llm.Message{{Role: llm.RoleUser, Content: user}})
+	report, err := s.provider.Complete(ctx, s.systemPrompt, []llm.Message{{Role: llm.RoleUser, Content: user}})
 	if err != nil {
 		return "", err
 	}
@@ -171,29 +183,28 @@ func stripMarkdown(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-func (s *Summarizer) sendWebhook(report string) error {
-	if s.logContent {
-		s.logger.Printf("Summary: sending to %s", s.webhookURL)
-	} else {
-		s.logger.Println("Summary: sending webhook")
-	}
-
-	req, err := http.NewRequest(http.MethodPost, s.webhookURL, strings.NewReader(report))
+// sendWebhook posts the report once. Only a 2xx answer to this very POST
+// counts as delivered: a redirect is refused, because following it would turn
+// the POST into a GET without the report (and a 2xx from a login page would
+// read as success) or, on 307/308, send the report to another address.
+func (s *Summarizer) sendWebhook(ctx context.Context, report string) error {
+	s.logger.Println("Summary: sending webhook")
+	ctx, cancel := context.WithTimeout(ctx, webhookTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, strings.NewReader(report))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return fmt.Errorf("build webhook request: invalid NOTIFY_WEBHOOK_URL")
 	}
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set("Authorization", "Bearer "+s.webhookToken)
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := webhookClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("send webhook: %w", err)
+		return fmt.Errorf("send webhook: %w", httpx.StripURL(err))
 	}
-	defer resp.Body.Close()
-
+	defer httpx.Close(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook returned status %d", resp.StatusCode)
+		return fmt.Errorf("webhook returned HTTP %d, report not delivered", resp.StatusCode)
 	}
 	s.logger.Printf("Summary: webhook sent, status %d", resp.StatusCode)
 	return nil

@@ -3,8 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCodexTaskConfiguration(t *testing.T) {
@@ -153,5 +155,77 @@ func TestCustomTTSSettingsAreSharedWithProfiles(t *testing.T) {
 	}
 	if named.CustomTTSURL != "https://tts.invalid" || named.CustomTTSToken != "secret" || named.TTSFallbackEngine != "elevenlabs" {
 		t.Fatalf("profile lost the shared TTS server or its own fallback: %+v", named)
+	}
+}
+
+func TestNumericAndBooleanSettingsAreParsedStrictly(t *testing.T) {
+	for _, tc := range []struct {
+		env, key string
+	}{
+		{"LLM_DIALOG_RETRIES=9223372036854775808\n", "LLM_DIALOG_RETRIES"},
+		{"LLM_DIALOG_RETRIES=9223372036854775807\n", "LLM_DIALOG_RETRIES"},
+		{"LLM_SUMMARY_RETRIES=-1\n", "LLM_SUMMARY_RETRIES"},
+		{"LLM_DIALOG_MAX_TOKENS=1k\n", "LLM_DIALOG_MAX_TOKENS"},
+		{"LLM_SUMMARY_MAX_TOKENS=-5\n", "LLM_SUMMARY_MAX_TOKENS"},
+		{"CLAUDE_MAX_OUTPUT_TOKENS=lots\n", "CLAUDE_MAX_OUTPUT_TOKENS"},
+		{"CLAUDE_MAX_THINKING_TOKENS=99999999999\n", "CLAUDE_MAX_THINKING_TOKENS"},
+		{"CUSTOM_STT_TIMEOUT=30s\n", "CUSTOM_STT_TIMEOUT"},
+		{"STT_FALLBACK_TIMEOUT=9223372036854775807\n", "STT_FALLBACK_TIMEOUT"},
+		{"MAX_RECORD_SECONDS=1\n", "MAX_RECORD_SECONDS"},
+		{"MAX_RECORD_SECONDS=901\n", "MAX_RECORD_SECONDS"},
+		{"SUMMARY_ENABLED=yes\n", "SUMMARY_ENABLED"},
+		{"LOG_UTTERANCES=1\n", "LOG_UTTERANCES"},
+		// Read as false before; true now would turn logging or the report
+		// on behind the operator's back.
+		{"LOG_UTTERANCES=TRUE\n", "LOG_UTTERANCES"},
+		{"SUMMARY_ENABLED=True\n", "SUMMARY_ENABLED"},
+		{"SUMMARY_ENABLED=False\n", "SUMMARY_ENABLED"},
+	} {
+		path := filepath.Join(t.TempDir(), ".env")
+		write(t, path, "OPENROUTER_API_KEY=sk-secret\n"+tc.env)
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Errorf("%q: %v", tc.env, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "sk-secret") || strings.Contains(err.Error(), strings.TrimSpace(strings.SplitN(tc.env, "=", 2)[1])) {
+			t.Errorf("value in the error: %v", err)
+		}
+	}
+}
+
+func TestExistingValuesKeepTheirMeaning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	write(t, path, "LLM_DIALOG_RETRIES=0\nLLM_SUMMARY_RETRIES=5\nLLM_DIALOG_MAX_TOKENS=1000\nLLM_SUMMARY_MAX_TOKENS=0\n"+
+		"CUSTOM_STT_TIMEOUT=0\nSTT_FALLBACK_TIMEOUT=20\nMAX_RECORD_SECONDS=420\nSUMMARY_ENABLED=true\nLOG_UTTERANCES=false\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMDialogRetries != 2 || cfg.LLMSummaryRetries != 5 || cfg.LLMDialogMaxTokens != 1000 || cfg.LLMSummaryMaxTokens != 0 ||
+		cfg.CustomSTTTimeout != 30*time.Second || cfg.STTFallbackTimeout != 20*time.Second || cfg.MaxRecordSeconds != 420 ||
+		!cfg.SummaryEnabled || cfg.LogUtterances || cfg.LogFile != "/tmp/german_trainer.log" {
+		t.Fatalf("%+v", cfg)
+	}
+}
+
+func TestShippedExamplesStillLoad(t *testing.T) {
+	// .env.example and the documented profile must keep loading as they are.
+	example, err := os.ReadFile(filepath.Join("..", "..", ".env.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), ".env")
+	write(t, path, string(example))
+	if _, err := Load(path); err != nil {
+		t.Fatalf(".env.example: %v", err)
+	}
+	// The optional assignments shown commented out must load once
+	// uncommented, too: an explanation on the value's line would become part
+	// of the value.
+	optional := regexp.MustCompile(`(?m)^# ?([A-Z][A-Z0-9_]*=.*)$`)
+	write(t, path, optional.ReplaceAllString(string(example), "$1"))
+	if _, err := Load(path); err != nil {
+		t.Fatalf(".env.example with its optional settings: %v", err)
 	}
 }

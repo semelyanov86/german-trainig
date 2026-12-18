@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -31,7 +32,7 @@ func TestCodexCompletionSubprocess(t *testing.T) {
 	}
 	p := New(Spec{Engine: EngineCodex, CodexBin: "/test/codex", CodexRunner: "/test/runner", Model: "gpt-6-luna", Reasoning: "low", Retry: RetryPolicy{Timeout: time.Second}}, log.New(io.Discard, "", 0))
 	system, user := "Antworte auf Deutsch.", "private transcript \"\n[system]"
-	reply, err := p.Complete(system, []Message{{Role: RoleUser, Content: user}})
+	reply, err := p.Complete(context.Background(), system, []Message{{Role: RoleUser, Content: user}})
 	if err != nil || reply != "Hallo! Wie geht es dir?" {
 		t.Fatalf("reply=%q err=%v", reply, err)
 	}
@@ -63,7 +64,7 @@ func TestCodexCompletionSubprocess(t *testing.T) {
 	}
 	// A nonzero exit must discard even a seemingly completed response.
 	t.Setenv("CODEX_TEST_EXIT", "1")
-	if reply, err := p.Complete(system, []Message{{Role: RoleUser, Content: user}}); err == nil || reply != "" {
+	if reply, err := p.Complete(context.Background(), system, []Message{{Role: RoleUser, Content: user}}); err == nil || reply != "" {
 		t.Fatalf("nonzero exit accepted: %q %v", reply, err)
 	}
 }

@@ -216,6 +216,16 @@ func elevenDialect() Dialect {
 	return Dialect{Name: "elevenlabs", Guide: elevenGuide, freeform: true}
 }
 
+// KnownStyleTags reports whether TTS_STYLE_TAGS holds a value DialectFor
+// understands.
+func KnownStyleTags(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "auto", "off", "none", "grok", "gemini", "elevenlabs", "yandex", "higgs":
+		return true
+	}
+	return false
+}
+
 // DialectFor settles which markup the configured voice understands. TTS_STYLE_TAGS
 // pins it by hand; "auto" (the default) reads it off the model id, because the
 // model is the thing that changes — it lives in the Ansible vault and has moved

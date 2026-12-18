@@ -1,65 +1,46 @@
 package tts
 
 import (
-	"fmt"
-	"io"
+	"context"
 	"log"
-	"net/http"
-	"os"
-	"os/exec"
-	"strings"
+	"net/url"
 	"time"
 )
 
+const elevenLabsEndpoint = "https://api.elevenlabs.io/v1/text-to-speech/"
+
 type ElevenLabsSynth struct {
-	cfg    Config
-	logger *log.Logger
+	cfg      Config
+	logger   *log.Logger
+	endpoint string // empty: elevenLabsEndpoint; set by tests
 }
 
-func (e *ElevenLabsSynth) Synthesize(text string) (string, []string, error) {
+func (e *ElevenLabsSynth) Synthesize(ctx context.Context, text string) (string, []string, error) {
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, fileEngineTimeout)
+	defer cancel()
 
-	url := fmt.Sprintf("https://api.elevenlabs.io/v1/text-to-speech/%s", e.cfg.ElevenVoiceID)
-	payload := fmt.Sprintf(`{"text":%q,"model_id":"%s"}`, text, e.cfg.ElevenModel)
-
-	req, err := http.NewRequest("POST", url, strings.NewReader(payload))
+	endpoint := e.endpoint
+	if endpoint == "" {
+		endpoint = elevenLabsEndpoint
+	}
+	// xi-api-key is not a header net/http strips on a cross-host redirect;
+	// requestAudio refuses redirects, so it only ever reaches this host.
+	body, _, err := requestAudio(ctx, "elevenlabs", endpoint+url.PathEscape(e.cfg.ElevenVoiceID),
+		map[string]string{"xi-api-key": e.cfg.ElevenAPIKey, "Accept": "audio/mpeg"},
+		map[string]string{"text": text, "model_id": e.cfg.ElevenModel})
 	if err != nil {
-		return "", nil, fmt.Errorf("create request: %w", err)
+		return "", nil, err
 	}
-	req.Header.Set("xi-api-key", e.cfg.ElevenAPIKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "audio/mpeg")
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", nil, fmt.Errorf("elevenlabs request: %w", err)
+	base := e.cfg.audioBase()
+	mp3File, out8k := base+".mp3", base+"_8k.wav"
+	files := []string{mp3File, out8k}
+	if err := writeNew(mp3File, body); err != nil {
+		return "", files, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", nil, fmt.Errorf("elevenlabs HTTP %d: %s", resp.StatusCode, string(body))
+	if err := toPhoneWAV(ctx, "elevenlabs", mp3File, out8k, nil); err != nil {
+		return "", files, err
 	}
-
-	mp3File := e.cfg.audioBase() + ".mp3"
-	out, err := os.Create(mp3File)
-	if err != nil {
-		return "", nil, fmt.Errorf("create mp3: %w", err)
-	}
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		out.Close()
-		return "", nil, fmt.Errorf("write mp3: %w", err)
-	}
-	out.Close()
-
-	out8k := mp3File[:len(mp3File)-4] + "_8k.wav"
-
-	ffCmd := exec.Command("ffmpeg", "-y", "-i", mp3File, "-ar", "8000", "-ac", "1", "-acodec", "pcm_s16le", "-f", "wav", out8k)
-	if ffOut, err := ffCmd.CombinedOutput(); err != nil {
-		return "", []string{mp3File}, fmt.Errorf("ffmpeg error: %w, output: %s", err, string(ffOut))
-	}
-
 	e.logger.Printf("ElevenLabs TTS took %v", time.Since(start))
-	return out8k, []string{mp3File, out8k}, nil
+	return out8k, files, nil
 }

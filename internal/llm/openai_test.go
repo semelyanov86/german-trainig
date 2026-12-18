@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log"
@@ -53,11 +54,11 @@ func TestOpenAIChatDialects(t *testing.T) {
 				if !reflect.DeepEqual(fields, want) {
 					t.Errorf("request = %v, want %v", fields, want)
 				}
-				io.WriteString(w, `{"choices":[{"message":{"content":" Guten Tag! "}}]}`)
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":" Guten Tag! "}}]}`)
 			}))
 			defer server.Close()
 			p.backend.endpoint = server.URL
-			got, err := p.Complete("Tutor", []Message{{Role: RoleUser, Content: "Hallo"}})
+			got, err := p.Complete(context.Background(), "Tutor", []Message{{Role: RoleUser, Content: "Hallo"}})
 			if err != nil || got != "Guten Tag!" {
 				t.Fatalf("got %q, %v", got, err)
 			}
@@ -72,11 +73,11 @@ func TestOpenAIAuthFailure(t *testing.T) {
 	defer server.Close()
 	p := newOpenAI(Spec{}, log.New(io.Discard, "", 0))
 	p.backend.endpoint = server.URL
-	if _, err := p.Complete("", nil); err == nil || !strings.Contains(err.Error(), "OPENAI_API_KEY") {
+	if _, err := p.Complete(context.Background(), "", nil); err == nil || !strings.Contains(err.Error(), "OPENAI_API_KEY") {
 		t.Fatalf("missing key: %v", err)
 	}
 	p.backend.apiKey = "rejected-key"
-	if _, err := p.Complete("", nil); err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "sensitive-value") {
+	if _, err := p.Complete(context.Background(), "", nil); err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "sensitive-value") {
 		t.Fatalf("unexpected authentication error: %v", err)
 	}
 }

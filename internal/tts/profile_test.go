@@ -2,6 +2,7 @@ package tts
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ func TestFreeformTagsMustBeEnglish(t *testing.T) {
 
 type captureSynth struct{ got string }
 
-func (s *captureSynth) Synthesize(text string) (string, []string, error) {
+func (s *captureSynth) Synthesize(_ context.Context, text string) (string, []string, error) {
 	s.got = text
 	return "audio.wav", nil, nil
 }
@@ -40,7 +41,7 @@ func TestPrivateStyleCleanupDoesNotLogSpeech(t *testing.T) {
 	var out bytes.Buffer
 	backend := &captureSynth{}
 	s := styled{backend: backend, dialect: Dialect{Name: "off"}, logger: log.New(&out, "", 0), logUtterances: false}
-	if _, _, err := s.Synthesize("[unknown] личный разговор"); err != nil {
+	if _, _, err := s.Synthesize(context.Background(), "[unknown] личный разговор"); err != nil {
 		t.Fatal(err)
 	}
 	if backend.got != "личный разговор" || strings.Contains(out.String(), "личный разговор") {
@@ -68,7 +69,7 @@ func TestElevenLabsProfileAudioTags(t *testing.T) {
 			}
 			backend := &captureSynth{}
 			synth.(*styled).backend = backend
-			if _, _, err := synth.Synthesize(tagged); err != nil {
+			if _, _, err := synth.Synthesize(context.Background(), tagged); err != nil {
 				t.Fatal(err)
 			}
 			want := plain

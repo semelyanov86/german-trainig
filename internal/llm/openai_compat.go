@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"german-trainer/internal/httpx"
 )
+
+// maxResponseBytes bounds a chat completion body. A long post-call analysis is
+// tens of kilobytes; anything near this limit is not a reply we can use.
+const maxResponseBytes = 8 << 20
+
+// maxErrorDetail bounds the provider message kept in an error.
+const maxErrorDetail = 512
 
 // chatBackend describes a Chat Completions provider and its wire format.
 type chatBackend struct {
@@ -36,6 +46,7 @@ type openAIChatProvider struct {
 	reasoning      string
 	maxTokens      int
 	retry          RetryPolicy
+	http           *http.Client
 	logger         *log.Logger
 }
 
@@ -48,6 +59,7 @@ func newOpenAIChat(b chatBackend, s Spec, logger *log.Logger) *openAIChatProvide
 		reasoning:      s.Reasoning,
 		maxTokens:      s.MaxTokens,
 		retry:          s.Retry.withDefaults(),
+		http:           httpx.NewClient(),
 		logger:         logger,
 	}
 }
@@ -58,8 +70,19 @@ type chatMessage struct {
 }
 
 // errPermanent marks a failure that cannot be fixed by trying again (a
-// malformed request of our own making), so the retry loop gives up at once.
+// malformed request of our own making, a reply cut off at the token limit), so
+// the retry loop gives up at once.
 var errPermanent = errors.New("permanent error")
+
+// ErrTruncated reports a reply the provider cut off at its token limit.
+var ErrTruncated = errors.New("reply truncated at the token limit")
+
+// permanent marks err as not worth retrying while keeping it unwrappable.
+type permanent struct{ err error }
+
+func (p permanent) Error() string        { return p.err.Error() }
+func (p permanent) Unwrap() error        { return p.err }
+func (p permanent) Is(target error) bool { return target == errPermanent }
 
 // apiError is a non-2xx reply. It keeps the status code so the retry loop can
 // tell a temporary failure (429/5xx — worth another attempt) from a permanent
@@ -90,23 +113,44 @@ func (e *apiError) transient() bool {
 // a single typo in LLM_*_FALLBACK_MODELS would otherwise break every call.
 const invalidModelIDMarker = " is not a valid model ID"
 
-// invalidModelID returns the model id the API rejected, when that is why the
-// request failed. Knowing *which* id is bad is what lets the retry keep the rest
-// of the fallback chain instead of discarding all of it.
-func (e *apiError) invalidModelID() (string, bool) {
+// invalidModelID returns which of the configured model ids the API rejected,
+// when that is why the request failed. Knowing *which* id is bad is what lets
+// the retry keep the rest of the fallback chain instead of discarding all of
+// it. The ids are matched whole, against the provider's own message: OpenRouter
+// ids carry variant suffixes ("vendor/model:free", ":nitro"), and cutting the
+// message at the last delimiter used to turn "vendor/model:free" into "free".
+func (e *apiError) invalidModelID(configured []string) (string, bool) {
 	if e.status != http.StatusBadRequest {
 		return "", false
 	}
-	i := strings.Index(e.body, invalidModelIDMarker)
-	if i < 0 {
+	message := e.body
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(e.body), &parsed) == nil && parsed.Error.Message != "" {
+		message = parsed.Error.Message
+	}
+	if !strings.Contains(message, invalidModelIDMarker) {
 		return "", false
 	}
-	// The id is the last token before the marker, inside a JSON string.
-	head := e.body[:i]
-	return head[strings.LastIndexAny(head, "\"' >:,{")+1:], true
+	best := ""
+	for _, id := range configured {
+		at := strings.Index(message, id+invalidModelIDMarker)
+		if id == "" || at < 0 || len(id) <= len(best) {
+			continue
+		}
+		// "x/vendor/model is not…" must not blame a configured "vendor/model".
+		if at > 0 && !strings.ContainsRune(" \t\"'`(,:{[", rune(message[at-1])) {
+			continue
+		}
+		best = id
+	}
+	return best, true
 }
 
-func (p *openAIChatProvider) Complete(system string, messages []Message) (string, error) {
+func (p *openAIChatProvider) Complete(ctx context.Context, system string, messages []Message) (string, error) {
 	if p.backend.nativeOpenAI && p.backend.apiKey == "" {
 		return "", errors.New("OpenAI chat: OPENAI_API_KEY is not set")
 	}
@@ -117,14 +161,14 @@ func (p *openAIChatProvider) Complete(system string, messages []Message) (string
 	attempt := 0
 	for {
 		attempt++
-		content, usedModel, usage, err := p.do(msgs, p.sendsFallbackList())
+		content, usedModel, usage, err := p.do(ctx, msgs, p.sendsFallbackList())
 		if err == nil {
 			p.logResult(usedModel, usage, time.Since(start))
 			return content, nil
 		}
 		lastErr = err
 
-		if errors.Is(err, errPermanent) {
+		if errors.Is(err, errPermanent) || ctx.Err() != nil {
 			return "", err
 		}
 
@@ -135,8 +179,8 @@ func (p *openAIChatProvider) Complete(system string, messages []Message) (string
 			// in one entry must not cost the working fallbacks (and with them the
 			// turn). Bounded: every pass removes one entry. It also does not
 			// spend a retry, which is why attempt is rolled back.
-			if bad, ok := apiErr.invalidModelID(); ok {
-				if !p.pruneFallback(bad) {
+			if bad, ok := apiErr.invalidModelID(p.fallbackModels); ok {
+				if bad == "" || !p.pruneFallback(bad) {
 					// Not one of ours: the primary model itself is invalid, and
 					// no retry can fix a bad id in the config.
 					return "", err
@@ -157,7 +201,15 @@ func (p *openAIChatProvider) Complete(system string, messages []Message) (string
 		delay := p.backoff(attempt, apiErr)
 		p.logger.Printf("WARN %s attempt %d/%d failed, retrying in %v: %v",
 			p.backend.name, attempt, p.retry.Attempts, delay, err)
-		time.Sleep(delay)
+		// The wait is cut short by the call's end: a caller who hung up, or a
+		// process asked to stop, has nobody left to retry for.
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("%s chat cancelled while waiting to retry: %w", p.backend.name, ctx.Err())
+		case <-timer.C:
+		}
 	}
 	return "", fmt.Errorf("%s chat failed after %d attempts: %w", p.backend.name, p.retry.Attempts, lastErr)
 }
@@ -194,7 +246,7 @@ func (p *openAIChatProvider) buildMessages(system string, messages []Message) []
 		msgs = append(msgs, chatMessage{Role: RoleSystem, Content: system})
 	}
 	for _, m := range messages {
-		msgs = append(msgs, chatMessage{Role: m.Role, Content: m.Content})
+		msgs = append(msgs, chatMessage(m))
 	}
 	return msgs
 }
@@ -228,7 +280,7 @@ type chatUsage struct {
 // do performs one request. It returns the reply, the model that actually
 // answered (which differs from the requested one when a fallback kicked in)
 // and the usage figures.
-func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, string, chatUsage, error) {
+func (p *openAIChatProvider) do(ctx context.Context, msgs []chatMessage, useFallback bool) (string, string, chatUsage, error) {
 	var usage chatUsage
 
 	body := map[string]interface{}{
@@ -268,33 +320,43 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return "", "", usage, fmt.Errorf("marshal request: %v: %w", err, errPermanent)
+		return "", "", usage, permanent{fmt.Errorf("marshal request: %w", err)}
 	}
 
-	req, err := http.NewRequest("POST", p.backend.endpoint, bytes.NewReader(payload))
+	ctx, cancel := context.WithTimeout(ctx, p.retry.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.backend.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", "", usage, fmt.Errorf("create request: %v: %w", err, errPermanent)
+		return "", "", usage, permanent{fmt.Errorf("create request: %w", httpx.StripURL(err))}
 	}
 	req.Header.Set("Authorization", "Bearer "+p.backend.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: p.retry.Timeout}
-	resp, err := client.Do(req)
+	resp, err := p.http.Do(req)
 	if err != nil {
+		err = fmt.Errorf("%s chat request: %w", p.backend.name, httpx.StripURL(err))
+		if errors.Is(err, httpx.ErrRedirect) {
+			// The endpoint answers every attempt the same way.
+			return "", "", usage, permanent{err}
+		}
 		// Connection reset, DNS hiccup, timeout — all worth another attempt.
-		return "", "", usage, fmt.Errorf("%s chat request: %w", p.backend.name, err)
+		return "", "", usage, err
 	}
-	defer resp.Body.Close()
+	defer httpx.Close(resp.Body)
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", usage, fmt.Errorf("read response: %w", err)
-	}
-	if resp.StatusCode != 200 {
-		detail := string(respBody)
+	if resp.StatusCode != http.StatusOK {
+		// The status decides what happens next; the body is only detail. A
+		// body that breaks off must not turn a permanent 401 into a
+		// retriable read error.
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorDetail))
+		detail := httpx.Excerpt(string(raw), maxErrorDetail)
 		if p.backend.nativeOpenAI {
 			// OpenAI authentication errors may echo part of the submitted key.
 			detail = http.StatusText(resp.StatusCode)
+		}
+		if readErr != nil {
+			// The detail is incomplete; the status still decides.
+			detail = strings.TrimSpace(detail + " (error body unreadable)")
 		}
 		return "", "", usage, &apiError{
 			backend:    p.backend.name,
@@ -303,6 +365,13 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
+	respBody, err := httpx.ReadLimited(resp.Body, maxResponseBytes)
+	if errors.Is(err, httpx.ErrTooLarge) {
+		return "", "", usage, permanent{fmt.Errorf("%s chat: %w", p.backend.name, err)}
+	}
+	if err != nil {
+		return "", "", usage, fmt.Errorf("%s chat read response: %w", p.backend.name, err)
+	}
 
 	var result struct {
 		Model   string `json:"model"` // the model that actually answered
@@ -310,6 +379,7 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			TotalTokens int     `json:"total_tokens"`
@@ -317,8 +387,10 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 			Cost        float64 `json:"cost"`     // openrouter, in USD credits
 		} `json:"usage"`
 	}
+	// The body of a 200 is the reply itself, i.e. the conversation: it stays
+	// out of every error message below.
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		return "", "", usage, fmt.Errorf("parse response: %w (body: %s)", err, string(respBody))
+		return "", "", usage, fmt.Errorf("%s chat: cannot parse response (%d bytes): %w", p.backend.name, len(respBody), err)
 	}
 	usage = chatUsage{
 		totalTokens: result.Usage.TotalTokens,
@@ -326,15 +398,25 @@ func (p *openAIChatProvider) do(msgs []chatMessage, useFallback bool) (string, s
 		cost:        result.Usage.Cost,
 	}
 	if len(result.Choices) == 0 {
-		return "", result.Model, usage, fmt.Errorf("%s chat: no choices in response: %s", p.backend.name, string(respBody))
+		return "", result.Model, usage, fmt.Errorf("%s chat: no choices in response", p.backend.name)
+	}
+	choice := result.Choices[0]
+
+	// A reply cut off at the token limit is not a reply: spoken, it stops
+	// mid-sentence; as a report, it loses its end without a trace. Another
+	// attempt would be cut at the same limit, so it is not retried.
+	if choice.FinishReason == "length" {
+		return "", result.Model, usage, permanent{fmt.Errorf("%s chat: %w (finish_reason=length, tokens=%d)",
+			p.backend.name, ErrTruncated, result.Usage.TotalTokens)}
 	}
 
 	// Reasoning models put their thoughts in a separate field, so an empty
 	// content here means the reply itself was lost (usually max_tokens spent on
 	// reasoning) — report it instead of playing silence to the caller.
-	content := strings.TrimSpace(result.Choices[0].Message.Content)
+	content := strings.TrimSpace(choice.Message.Content)
 	if content == "" {
-		return "", result.Model, usage, fmt.Errorf("%s chat: empty content in response: %s", p.backend.name, string(respBody))
+		return "", result.Model, usage, fmt.Errorf("%s chat: empty content in response (finish_reason=%q, tokens=%d)",
+			p.backend.name, choice.FinishReason, result.Usage.TotalTokens)
 	}
 	return content, result.Model, usage, nil
 }

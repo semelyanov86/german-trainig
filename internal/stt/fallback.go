@@ -1,6 +1,7 @@
 package stt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -19,22 +20,27 @@ type fallbackTranscriber struct {
 	logger       *log.Logger
 }
 
-func (f *fallbackTranscriber) Transcribe(wavPath string) (string, error) {
-	text, err := f.primary.Transcribe(wavPath)
+func (f *fallbackTranscriber) Transcribe(ctx context.Context, wavPath string) (string, error) {
+	text, err := f.primary.Transcribe(ctx, wavPath)
 	if err == nil {
 		// The empty transcript is included on purpose: silence is an answer, and
 		// asking a hosted model to transcribe that same silence is precisely how
 		// the 2026-08-19 call filled up with invented phrases.
 		return text, nil
 	}
+	if ctx.Err() != nil {
+		// The call is over: nobody is waiting for the fallback's answer.
+		return "", err
+	}
 	f.logger.Printf("WARN %s STT failed (%v), falling back to %s", f.primaryName, err, f.fallbackName)
 
-	text, fallbackErr := f.fallback.Transcribe(wavPath)
+	text, fallbackErr := f.fallback.Transcribe(ctx, wavPath)
 	if fallbackErr != nil {
 		// Both messages, because during an outage the interesting question is
-		// whether the two engines failed for the same reason.
-		return "", fmt.Errorf("%s stt failed (%v), %s fallback: %w",
-			f.primaryName, err, f.fallbackName, fallbackErr)
+		// whether the two engines failed for the same reason; both errors stay
+		// reachable for errors.Is/As.
+		return "", &bothFailed{primary: err, fallback: fallbackErr,
+			msg: fmt.Sprintf("%s stt failed (%v), %s fallback: %v", f.primaryName, err, f.fallbackName, fallbackErr)}
 	}
 	f.logger.Printf("%s STT answered instead of %s", f.fallbackName, f.primaryName)
 	return text, nil
@@ -48,6 +54,20 @@ type misconfigured struct {
 	reason string
 }
 
-func (m misconfigured) Transcribe(string) (string, error) {
+func (m misconfigured) Transcribe(context.Context, string) (string, error) {
 	return "", errors.New(m.reason)
 }
+
+// bothFailed keeps the errors of both engines. Unwrap gives the fallback's,
+// the one that decided the turn; Is and As also look at the primary's.
+type bothFailed struct {
+	primary, fallback error
+	msg               string
+}
+
+func (e *bothFailed) Error() string { return e.msg }
+func (e *bothFailed) Unwrap() error { return e.fallback }
+
+func (e *bothFailed) Is(target error) bool { return errors.Is(e.primary, target) }
+
+func (e *bothFailed) As(target interface{}) bool { return errors.As(e.primary, target) }

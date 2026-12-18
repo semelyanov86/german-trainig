@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -30,11 +29,16 @@ type Scenario struct {
 	LogUtterances    bool
 	MaxRecordSeconds int    // maximum length of one caller utterance
 	SummaryMode      string // analysis or transcript_advice
+	// FailureSound is an Asterisk sound (a name such as "custom/tts-down",
+	// no extension) played when the voice cannot speak at all, right before
+	// the call ends. Empty: the call ends without it.
+	FailureSound string
 }
 
 type Config struct {
 	Scenario
 	ProfileIDs          []string // explicit allowlist for named profiles
+	LogFile             string   // LOG_FILE, created 0600; default /tmp/german_trainer.log
 	GroqAPIKey          string
 	ElevenAPIKey        string
 	ElevenVoiceID       string
@@ -201,15 +205,39 @@ func resolveFallbacks(engine string, configured []string, primary string) []stri
 	return out
 }
 
-// seconds parses a duration written as whole seconds, the unit every timeout key
-// in the .env uses. A missing or malformed value yields 0, meaning "use the
-// built-in default".
-func seconds(v string) time.Duration {
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n <= 0 {
-		return 0
+// Numeric settings are parsed strictly: a value that is not a whole number, or
+// that falls outside its range, is a configuration error naming the key. A
+// typo used to read as zero and silently select a default, and an overflow
+// turned a retry count into an unbounded one.
+func intIn(key, val string, min, max int) (int, error) {
+	n, err := strconv.Atoi(val)
+	if err != nil || n < min || n > max {
+		return 0, fmt.Errorf("%s must be a whole number between %d and %d", key, min, max)
 	}
-	return time.Duration(n) * time.Second
+	return n, nil
+}
+
+// seconds parses a timeout written as whole seconds, the unit every timeout
+// key in the .env uses. 0 keeps meaning "the built-in default", as it always
+// has; the upper bound keeps the conversion to a Duration far from overflow.
+func seconds(key, val string) (time.Duration, error) {
+	n, err := intIn(key, val, 0, 600)
+	return time.Duration(n) * time.Second, err
+}
+
+// flag parses a boolean setting. Only true and false, in lowercase, are
+// accepted. Every other value, "TRUE" included, used to read as false without
+// a word; reading "TRUE" as true now would silently turn on what a profile had
+// off (LOG_UTTERANCES puts the caller's speech into the log), so such a value
+// stops the load instead and names the key.
+func flag(key, val string) (bool, error) {
+	switch val {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s must be true or false, in lowercase", key)
 }
 
 func Load(path string) (*Config, error) { return LoadProfile(path, "") }
@@ -242,6 +270,7 @@ func LoadProfile(path, id string) (*Config, error) {
 	cfg.GreetingNotice = ""
 	cfg.SilenceLine, cfg.GlitchLine, cfg.OutageLine = "", "", ""
 	cfg.HistoryRole = ""
+	cfg.FailureSound = ""
 	cfg.SummaryEnabled = false
 	cfg.LogUtterances = false
 	cfg.MaxRecordSeconds = 0
@@ -280,14 +309,12 @@ func contains(items []string, item string) bool {
 }
 
 func applyFile(cfg *Config, path string) error {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("open env file %s: %w", path, err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -295,195 +322,215 @@ func applyFile(cfg *Config, path string) error {
 		if len(parts) != 2 {
 			continue
 		}
-		key := strings.TrimSpace(parts[0])
-		val := strings.TrimSpace(parts[1])
-		switch key {
-		case "PROFILE_IDS":
-			cfg.ProfileIDs = splitModels(val)
-		case "LANGUAGE":
-			cfg.Language = val
-		case "STT_LANGUAGE":
-			cfg.STTLanguage = val
-		case "GREETING_PROMPT":
-			cfg.GreetingPrompt = val
-		case "GREETING_NOTICE":
-			cfg.GreetingNotice = val
-		case "THEME_PROMPT":
-			cfg.ThemePrompt = val
-		case "SILENCE_PROMPT":
-			cfg.SilencePrompt = val
-		case "SILENCE_LINE":
-			cfg.SilenceLine = val
-		case "GLITCH_LINE":
-			cfg.GlitchLine = val
-		case "OUTAGE_LINE":
-			cfg.OutageLine = val
-		case "HISTORY_ROLE":
-			cfg.HistoryRole = val
-		case "SUMMARY_ENABLED":
-			cfg.SummaryEnabled = val == "true"
-		case "SUMMARY_PREFIX":
-			cfg.SummaryPrefix = val
-		case "LOG_UTTERANCES":
-			cfg.LogUtterances = val == "true"
-		case "MAX_RECORD_SECONDS":
-			n, err := strconv.Atoi(val)
-			if err != nil || n < 1 || n > 900 {
-				return fmt.Errorf("MAX_RECORD_SECONDS must be an integer between 1 and 900")
-			}
-			cfg.MaxRecordSeconds = n
-		case "SUMMARY_MODE":
-			if val != "analysis" && val != "transcript_advice" {
-				return fmt.Errorf("SUMMARY_MODE must be analysis or transcript_advice")
-			}
-			cfg.SummaryMode = val
-		case "GROQ_API_KEY":
-			cfg.GroqAPIKey = val
-		case "ELEVENLABS_API_KEY":
-			cfg.ElevenAPIKey = val
-		case "ELEVENLABS_VOICE_ID":
-			cfg.ElevenVoiceID = val
-		case "ELEVENLABS_MODEL":
-			cfg.ElevenModel = val
-		case "OPENAI_TTS_API_KEY":
-			cfg.OpenAITTSAPIKey = val
-		case "OPENAI_API_KEY":
-			cfg.OpenAIAPIKey = val
-		case "OPENAI_TTS_MODEL":
-			cfg.OpenAIModel = val
-		case "OPENAI_TTS_VOICE":
-			cfg.OpenAIVoice = val
-		case "TTS_ENGINE":
-			cfg.TTSEngine = val
-		case "TTS_STYLE_TAGS":
-			cfg.TTSStyleTags = val
-		case "TTS_FALLBACK_ENGINE":
-			cfg.TTSFallbackEngine = val
-		case "CUSTOM_TTS_URL":
-			cfg.CustomTTSURL = val
-		case "CUSTOM_TTS_TOKEN":
-			cfg.CustomTTSToken = val
-		case "CUSTOM_TTS_VOICE":
-			cfg.CustomTTSVoice = val
-		case "CUSTOM_TTS_LANGUAGE":
-			cfg.CustomTTSLanguage = val
-		case "YANDEX_TOKEN":
-			cfg.YandexToken = val
-		case "YANDEX_AUTH_TYPE":
-			cfg.YandexAuthType = val
-		case "YANDEX_FOLDER_ID":
-			cfg.YandexFolderID = val
-		case "YANDEX_TTS_MODEL":
-			cfg.YandexTTSModel = val
-		case "YANDEX_TTS_VOICE":
-			cfg.YandexTTSVoice = val
-		case "YANDEX_TTS_ROLE":
-			cfg.YandexTTSRole = val
-		case "CLAUDE_MODEL":
-			cfg.ClaudeModel = val
-		case "PIPER_MODEL":
-			cfg.PiperModel = val
-		case "SKILL_FILE":
-			cfg.SkillFile = val
-		case "SUMMARY_SKILL_FILE":
-			cfg.SummarySkillFile = val
-		case "CLAUDE_BIN":
-			cfg.ClaudeBin = val
-		case "CODEX_BIN":
-			cfg.CodexBin = val
-		case "CODEX_RUNNER":
-			cfg.CodexRunner = val
-		case "HISTORY_DIR":
-			cfg.HistoryDir = val
-		case "NOTIFY_WEBHOOK_URL":
-			cfg.NotifyWebhookURL = val
-		case "NOTIFY_WEBHOOK_TOKEN":
-			cfg.NotifyWebhookToken = val
-		case "WEBHOOK_URL":
-			cfg.WebhookBaseURL = val
-		case "STT_ENGINE":
-			cfg.STTEngine = val
-		case "POLZA_API_KEY":
-			cfg.PolzaAPIKey = val
-		case "POLZA_STT_MODEL":
-			cfg.PolzaSTTModel = val
-		case "POLZA_TTS_MODEL":
-			cfg.PolzaTTSModel = val
-		case "POLZA_TTS_VOICE":
-			cfg.PolzaTTSVoice = val
-		case "OPENROUTER_API_KEY":
-			cfg.OpenRouterAPIKey = val
-		case "OPENROUTER_STT_MODEL":
-			cfg.OpenRouterSTTModel = val
-		case "OPENROUTER_TTS_MODEL":
-			cfg.OpenRouterTTSModel = val
-		case "OPENROUTER_TTS_VOICE":
-			cfg.OpenRouterTTSVoice = val
-		case "OPENROUTER_TTS_FORMAT":
-			cfg.OpenRouterTTSFormat = val
-		case "CUSTOM_STT_URL":
-			cfg.CustomSTTURL = val
-		case "CUSTOM_STT_API_KEY":
-			cfg.CustomSTTAPIKey = val
-		case "CUSTOM_STT_MODEL":
-			cfg.CustomSTTModel = val
-		case "CUSTOM_STT_LANGUAGE":
-			cfg.CustomSTTLanguage = val
-		case "CUSTOM_STT_TIMEOUT":
-			cfg.CustomSTTTimeout = seconds(val)
-		case "STT_FALLBACK_ENGINE":
-			cfg.STTFallbackEngine = val
-		case "STT_FALLBACK_TIMEOUT":
-			cfg.STTFallbackTimeout = seconds(val)
-		case "THEMES_FILE":
-			cfg.ThemesFile = val
-		case "LLM_ENGINE":
-			cfg.LLMEngine = val
-		case "LLM_DIALOG_ENGINE":
-			cfg.LLMDialogEngine = val
-		case "LLM_SUMMARY_ENGINE":
-			cfg.LLMSummaryEngine = val
-		case "LLM_MODEL":
-			cfg.LLMModel = val
-		case "LLM_SUMMARY_MODEL":
-			cfg.LLMSummaryModel = val
-		case "LLM_DIALOG_TEMPERATURE":
-			cfg.LLMDialogTemperature = val
-		case "LLM_DIALOG_REASONING":
-			cfg.LLMDialogReasoning = val
-		case "LLM_DIALOG_MAX_TOKENS":
-			cfg.LLMDialogMaxTokens, _ = strconv.Atoi(val)
-		case "LLM_SUMMARY_TEMPERATURE":
-			cfg.LLMSummaryTemperature = val
-		case "LLM_SUMMARY_REASONING":
-			cfg.LLMSummaryReasoning = val
-		case "LLM_SUMMARY_MAX_TOKENS":
-			cfg.LLMSummaryMaxTokens, _ = strconv.Atoi(val)
-		case "LLM_DIALOG_FALLBACK_MODELS":
-			// A present-but-empty key means "no fallback", which is why this is
-			// a non-nil empty slice: nil selects the built-in chain below.
-			cfg.LLMDialogFallbackModels = append([]string{}, splitModels(val)...)
-		case "LLM_SUMMARY_FALLBACK_MODELS":
-			cfg.LLMSummaryFallbackModels = append([]string{}, splitModels(val)...)
-		case "LLM_DIALOG_RETRIES":
-			cfg.LLMDialogRetries, _ = strconv.Atoi(val)
-		case "LLM_SUMMARY_RETRIES":
-			cfg.LLMSummaryRetries, _ = strconv.Atoi(val)
-		case "CLAUDE_MAX_OUTPUT_TOKENS":
-			cfg.ClaudeMaxOutputTokens, _ = strconv.Atoi(val)
-		case "CLAUDE_MAX_THINKING_TOKENS":
-			cfg.ClaudeMaxThinkingTokens, _ = strconv.Atoi(val)
-		case "CLAUDE_EFFORT":
-			cfg.ClaudeEffort = val
+		if err := set(cfg, strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(path), err)
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return err
 	}
 	return nil
 }
 
+// set applies one key. Values are never part of an error: a key can hold a
+// secret.
+func set(cfg *Config, key, val string) error {
+	var err error
+	switch key {
+	case "PROFILE_IDS":
+		cfg.ProfileIDs = splitModels(val)
+	case "LANGUAGE":
+		cfg.Language = val
+	case "STT_LANGUAGE":
+		cfg.STTLanguage = val
+	case "GREETING_PROMPT":
+		cfg.GreetingPrompt = val
+	case "GREETING_NOTICE":
+		cfg.GreetingNotice = val
+	case "THEME_PROMPT":
+		cfg.ThemePrompt = val
+	case "SILENCE_PROMPT":
+		cfg.SilencePrompt = val
+	case "SILENCE_LINE":
+		cfg.SilenceLine = val
+	case "GLITCH_LINE":
+		cfg.GlitchLine = val
+	case "OUTAGE_LINE":
+		cfg.OutageLine = val
+	case "HISTORY_ROLE":
+		cfg.HistoryRole = val
+	case "FAILURE_SOUND":
+		cfg.FailureSound = val
+	case "LOG_FILE":
+		cfg.LogFile = val
+	case "SUMMARY_ENABLED":
+		cfg.SummaryEnabled, err = flag(key, val)
+	case "SUMMARY_PREFIX":
+		cfg.SummaryPrefix = val
+	case "LOG_UTTERANCES":
+		cfg.LogUtterances, err = flag(key, val)
+	case "MAX_RECORD_SECONDS":
+		// Two seconds is the shortest recording that can hold the 1.2s
+		// of speech a turn needs before it is sent to STT.
+		cfg.MaxRecordSeconds, err = intIn(key, val, 2, 900)
+	case "SUMMARY_MODE":
+		if val != "analysis" && val != "transcript_advice" {
+			return fmt.Errorf("SUMMARY_MODE must be analysis or transcript_advice")
+		}
+		cfg.SummaryMode = val
+	case "GROQ_API_KEY":
+		cfg.GroqAPIKey = val
+	case "ELEVENLABS_API_KEY":
+		cfg.ElevenAPIKey = val
+	case "ELEVENLABS_VOICE_ID":
+		cfg.ElevenVoiceID = val
+	case "ELEVENLABS_MODEL":
+		cfg.ElevenModel = val
+	case "OPENAI_TTS_API_KEY":
+		cfg.OpenAITTSAPIKey = val
+	case "OPENAI_API_KEY":
+		cfg.OpenAIAPIKey = val
+	case "OPENAI_TTS_MODEL":
+		cfg.OpenAIModel = val
+	case "OPENAI_TTS_VOICE":
+		cfg.OpenAIVoice = val
+	case "TTS_ENGINE":
+		cfg.TTSEngine = val
+	case "TTS_STYLE_TAGS":
+		cfg.TTSStyleTags = val
+	case "TTS_FALLBACK_ENGINE":
+		cfg.TTSFallbackEngine = val
+	case "CUSTOM_TTS_URL":
+		cfg.CustomTTSURL = val
+	case "CUSTOM_TTS_TOKEN":
+		cfg.CustomTTSToken = val
+	case "CUSTOM_TTS_VOICE":
+		cfg.CustomTTSVoice = val
+	case "CUSTOM_TTS_LANGUAGE":
+		cfg.CustomTTSLanguage = val
+	case "YANDEX_TOKEN":
+		cfg.YandexToken = val
+	case "YANDEX_AUTH_TYPE":
+		cfg.YandexAuthType = val
+	case "YANDEX_FOLDER_ID":
+		cfg.YandexFolderID = val
+	case "YANDEX_TTS_MODEL":
+		cfg.YandexTTSModel = val
+	case "YANDEX_TTS_VOICE":
+		cfg.YandexTTSVoice = val
+	case "YANDEX_TTS_ROLE":
+		cfg.YandexTTSRole = val
+	case "CLAUDE_MODEL":
+		cfg.ClaudeModel = val
+	case "PIPER_MODEL":
+		cfg.PiperModel = val
+	case "SKILL_FILE":
+		cfg.SkillFile = val
+	case "SUMMARY_SKILL_FILE":
+		cfg.SummarySkillFile = val
+	case "CLAUDE_BIN":
+		cfg.ClaudeBin = val
+	case "CODEX_BIN":
+		cfg.CodexBin = val
+	case "CODEX_RUNNER":
+		cfg.CodexRunner = val
+	case "HISTORY_DIR":
+		cfg.HistoryDir = val
+	case "NOTIFY_WEBHOOK_URL":
+		cfg.NotifyWebhookURL = val
+	case "NOTIFY_WEBHOOK_TOKEN":
+		cfg.NotifyWebhookToken = val
+	case "WEBHOOK_URL":
+		cfg.WebhookBaseURL = val
+	case "STT_ENGINE":
+		cfg.STTEngine = val
+	case "POLZA_API_KEY":
+		cfg.PolzaAPIKey = val
+	case "POLZA_STT_MODEL":
+		cfg.PolzaSTTModel = val
+	case "POLZA_TTS_MODEL":
+		cfg.PolzaTTSModel = val
+	case "POLZA_TTS_VOICE":
+		cfg.PolzaTTSVoice = val
+	case "OPENROUTER_API_KEY":
+		cfg.OpenRouterAPIKey = val
+	case "OPENROUTER_STT_MODEL":
+		cfg.OpenRouterSTTModel = val
+	case "OPENROUTER_TTS_MODEL":
+		cfg.OpenRouterTTSModel = val
+	case "OPENROUTER_TTS_VOICE":
+		cfg.OpenRouterTTSVoice = val
+	case "OPENROUTER_TTS_FORMAT":
+		cfg.OpenRouterTTSFormat = val
+	case "CUSTOM_STT_URL":
+		cfg.CustomSTTURL = val
+	case "CUSTOM_STT_API_KEY":
+		cfg.CustomSTTAPIKey = val
+	case "CUSTOM_STT_MODEL":
+		cfg.CustomSTTModel = val
+	case "CUSTOM_STT_LANGUAGE":
+		cfg.CustomSTTLanguage = val
+	case "CUSTOM_STT_TIMEOUT":
+		cfg.CustomSTTTimeout, err = seconds(key, val)
+	case "STT_FALLBACK_ENGINE":
+		cfg.STTFallbackEngine = val
+	case "STT_FALLBACK_TIMEOUT":
+		cfg.STTFallbackTimeout, err = seconds(key, val)
+	case "THEMES_FILE":
+		cfg.ThemesFile = val
+	case "LLM_ENGINE":
+		cfg.LLMEngine = val
+	case "LLM_DIALOG_ENGINE":
+		cfg.LLMDialogEngine = val
+	case "LLM_SUMMARY_ENGINE":
+		cfg.LLMSummaryEngine = val
+	case "LLM_MODEL":
+		cfg.LLMModel = val
+	case "LLM_SUMMARY_MODEL":
+		cfg.LLMSummaryModel = val
+	case "LLM_DIALOG_TEMPERATURE":
+		cfg.LLMDialogTemperature = val
+	case "LLM_DIALOG_REASONING":
+		cfg.LLMDialogReasoning = val
+	case "LLM_DIALOG_MAX_TOKENS":
+		cfg.LLMDialogMaxTokens, err = intIn(key, val, 0, maxTokens)
+	case "LLM_SUMMARY_TEMPERATURE":
+		cfg.LLMSummaryTemperature = val
+	case "LLM_SUMMARY_REASONING":
+		cfg.LLMSummaryReasoning = val
+	case "LLM_SUMMARY_MAX_TOKENS":
+		cfg.LLMSummaryMaxTokens, err = intIn(key, val, 0, maxTokens)
+	case "LLM_DIALOG_FALLBACK_MODELS":
+		// A present-but-empty key means "no fallback", which is why this is
+		// a non-nil empty slice: nil selects the built-in chain below.
+		cfg.LLMDialogFallbackModels = append([]string{}, splitModels(val)...)
+	case "LLM_SUMMARY_FALLBACK_MODELS":
+		cfg.LLMSummaryFallbackModels = append([]string{}, splitModels(val)...)
+	case "LLM_DIALOG_RETRIES":
+		cfg.LLMDialogRetries, err = intIn(key, val, 0, maxRetries)
+	case "LLM_SUMMARY_RETRIES":
+		cfg.LLMSummaryRetries, err = intIn(key, val, 0, maxRetries)
+	case "CLAUDE_MAX_OUTPUT_TOKENS":
+		cfg.ClaudeMaxOutputTokens, err = intIn(key, val, 0, maxTokens)
+	case "CLAUDE_MAX_THINKING_TOKENS":
+		cfg.ClaudeMaxThinkingTokens, err = intIn(key, val, 0, maxTokens)
+	case "CLAUDE_EFFORT":
+		cfg.ClaudeEffort = val
+	}
+	return err
+}
+
+// Upper bounds of the numeric keys. 0 keeps its historical meaning, "use the
+// built-in default" (or, for MAX_TOKENS, "do not send the field").
+const (
+	maxTokens  = 1000000
+	maxRetries = 10
+)
+
+// DefaultLogFile is the log without LOG_FILE.
+const DefaultLogFile = "/tmp/german_trainer.log"
+
 func defaults(cfg *Config) {
+	if cfg.LogFile == "" {
+		cfg.LogFile = DefaultLogFile
+	}
 	if cfg.MaxRecordSeconds == 0 {
 		cfg.MaxRecordSeconds = 150
 	}

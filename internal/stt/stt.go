@@ -1,13 +1,29 @@
 package stt
 
 import (
+	"context"
 	"log"
 	"strings"
 	"time"
 )
 
+// Transcriber turns one recording into text. A successful empty transcript
+// means the caller said nothing; it is an answer, not a failure.
 type Transcriber interface {
-	Transcribe(wavPath string) (string, error)
+	Transcribe(ctx context.Context, wavPath string) (string, error)
+}
+
+// Engines lists the STT_ENGINE values New knows; empty selects groq.
+var Engines = []string{"groq", "polza", "openrouter", "custom"}
+
+// KnownEngine reports whether name selects an engine.
+func KnownEngine(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return true
+	}
+	_, ok := specFor(name, Config{})
+	return ok
 }
 
 type Config struct {
@@ -47,9 +63,17 @@ func language(cfg Config) string {
 // New builds the transcriber for the configured engine, wrapped in a fallback to
 // a second engine when one is configured.
 func New(engine string, cfg Config, logger *log.Logger) Transcriber {
+	engine = strings.TrimSpace(engine)
 	fallbackEngine := strings.TrimSpace(cfg.FallbackEngine)
-	primary, _ := specFor(strings.TrimSpace(engine), cfg)
+	primary, primaryKnown := specFor(engine, cfg)
 	fallback, known := specFor(fallbackEngine, cfg)
+	if !primaryKnown && engine != "" {
+		// The same rule as for the fallback: a typo must not send the
+		// caller's audio to Groq. Every turn fails into the fallback, if one
+		// is configured, and the log says why.
+		logger.Printf("ERROR unknown STT_ENGINE %q", engine)
+		primary = sttSpec{name: "Unknown", unknown: engine}
+	}
 
 	switch {
 	case fallbackEngine == "":
@@ -60,9 +84,9 @@ func New(engine string, cfg Config, logger *log.Logger) Transcriber {
 		// our own German server.
 		logger.Printf("ERROR unknown STT_FALLBACK_ENGINE %q, fallback disabled", fallbackEngine)
 	case fallback.name == primary.name:
-		// Compared by resolved engine, not by config string: an unknown value
-		// (and an unset STT_ENGINE) resolves to Groq, so "groq" as the fallback
-		// of an unset primary would otherwise wrap an engine around itself.
+		// Compared by resolved engine, not by config string: an unset
+		// STT_ENGINE resolves to Groq, so "groq" as the fallback of an unset
+		// primary would otherwise wrap an engine around itself.
 		logger.Printf("WARN STT fallback engine resolves to the primary one (%s), fallback disabled", primary.name)
 	default:
 		return newFallback(primary, fallback, cfg, logger)
@@ -91,8 +115,8 @@ func newFallback(primary, fallback sttSpec, cfg Config, logger *log.Logger) Tran
 }
 
 // specFor maps an STT_ENGINE value to its endpoint description. The bool reports
-// whether the value was actually recognised: an unknown *primary* engine selects
-// Groq, as it always has, while an unknown fallback is refused by the caller.
+// whether the value was actually recognised: the empty name selects Groq, the
+// historical default, and the caller refuses any other unknown value.
 func specFor(engine string, cfg Config) (sttSpec, bool) {
 	switch engine {
 	case "polza":
@@ -112,6 +136,9 @@ func specFor(engine string, cfg Config) (sttSpec, bool) {
 // without an endpoint, and that is a config error worth reporting rather than
 // papering over.
 func build(spec sttSpec, logger *log.Logger) Transcriber {
+	if spec.unknown != "" {
+		return misconfigured{reason: "unknown STT_ENGINE " + strings.TrimSpace(spec.unknown)}
+	}
 	if spec.endpoint == "" {
 		logger.Printf("ERROR STT engine %s has no endpoint: CUSTOM_STT_URL is not set", spec.name)
 		return misconfigured{reason: "CUSTOM_STT_URL is not set"}

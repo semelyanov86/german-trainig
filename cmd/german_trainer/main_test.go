@@ -1,9 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"encoding/binary"
-	"errors"
 	"io"
 	"log"
 	"os"
@@ -12,152 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"german-trainer/internal/agi"
 	"german-trainer/internal/config"
 	"german-trainer/internal/llm"
-	"german-trainer/internal/session"
-	"german-trainer/internal/tts"
 )
-
-type finalTranscriber struct {
-	text  string
-	calls int
-}
-
-func (s *finalTranscriber) Transcribe(string) (string, error) {
-	s.calls++
-	return s.text, nil
-}
-
-func TestFinalHangupRecordingIsIncludedWithSpeechGuards(t *testing.T) {
-	logger := log.New(io.Discard, "", 0)
-	cfg := &config.Config{Scenario: config.Scenario{Language: "ru", SummaryMode: "transcript_advice"}}
-	for _, tc := range []struct {
-		samples     int
-		text, reply string
-		want        bool
-	}{
-		{16000, "Я потерял работу и хочу об этом поговорить.", "", true},
-		{16000, "Мне тяжело.", "200 result=-1 endpos=16000", true},
-		{8000, "выдуманные слова", "", false},
-		{16000, "", "", false},
-		{16000, "다섯", "", false},
-	} {
-		var wav bytes.Buffer
-		wav.WriteString("RIFF")
-		binary.Write(&wav, binary.LittleEndian, uint32(12+tc.samples*2))
-		wav.WriteString("WAVEdata")
-		binary.Write(&wav, binary.LittleEndian, uint32(tc.samples*2))
-		wav.Write(make([]byte, tc.samples*2))
-		path := filepath.Join(t.TempDir(), "last.wav")
-		os.WriteFile(path, wav.Bytes(), 0600)
-		sess := session.New(t.TempDir(), logger)
-		tr := &finalTranscriber{text: tc.text}
-		captureFinalUtterance(path, tc.reply, cfg, tr, sess, logger)
-		if got := strings.Contains(sess.ReadHistory(), "User: "); got != tc.want {
-			t.Errorf("final utterance captured=%v, want %v for %+v", got, tc.want, tc)
-		}
-		if tc.samples < minSpeechSamples && tr.calls != 0 {
-			t.Fatal("short noise reached STT")
-		}
-	}
-}
-
-type playbackSynth struct{ err error }
-
-func (s playbackSynth) Speak(string) (tts.Audio, error) {
-	return &pieces{paths: []string{"/tmp/test-playback.wav"}}, s.err
-}
-
-// pieces is a reply handed out as several files, optionally breaking off
-// after the last one.
-type pieces struct {
-	paths   []string
-	err     error
-	stopped bool
-}
-
-func (p *pieces) Next() (string, error) {
-	if p.stopped || len(p.paths) == 0 {
-		return "", p.err
-	}
-	path := p.paths[0]
-	p.paths = p.paths[1:]
-	return path, nil
-}
-
-func (p *pieces) Files() []string { return nil }
-func (p *pieces) Stop()           { p.stopped = true }
-
-// brokenOnce is a streaming voice whose first reply breaks off mid-playback.
-type brokenOnce struct{ calls int }
-
-func (b *brokenOnce) Speak(string) (tts.Audio, error) {
-	b.calls++
-	if b.calls == 1 {
-		return &pieces{paths: []string{"/tmp/a_00.sln", "/tmp/a_01.sln"}, err: errors.New("reply incomplete")}, nil
-	}
-	return &pieces{paths: []string{"/tmp/b_00.sln", "/tmp/b_01.sln", "/tmp/b_02.sln"}}, nil
-}
-
-func TestStreamedReplyPlaysEveryPieceAndRepeatsABrokenOne(t *testing.T) {
-	logger := log.New(io.Discard, "", 0)
-	sess := session.New(t.TempDir(), logger)
-	sess.SpokenRole = "Tutor"
-	var sent bytes.Buffer
-	ch := agi.NewChannel(strings.NewReader(strings.Repeat("200 result=0 endpos=8000\n", 10)), &sent, logger)
-	voice := &brokenOnce{}
-	if !playTTS(ch, sess, voice, "<|emotion:amusement|>Ach komm.", logger) {
-		t.Fatal("channel reported dead")
-	}
-	want := []string{
-		"EXEC StopMusicOnHold", "STREAM FILE /tmp/a_00 \"\"", "STREAM FILE /tmp/a_01 \"\"",
-		"EXEC StartMusicOnHold " + mohClass,
-		"EXEC StopMusicOnHold", "STREAM FILE /tmp/b_00 \"\"", "STREAM FILE /tmp/b_01 \"\"", "STREAM FILE /tmp/b_02 \"\"",
-	}
-	if got := strings.Split(strings.TrimSpace(sent.String()), "\n"); strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("AGI commands:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
-	}
-	if voice.calls != 2 {
-		t.Fatalf("reply requested %d times, want 2", voice.calls)
-	}
-	if got := sess.ReadHistory(); got != "Tutor: Ach komm.\n" {
-		t.Fatalf("spoken transcript: %q", got)
-	}
-}
-
-func TestHangupStopsAStreamedReply(t *testing.T) {
-	logger := log.New(io.Discard, "", 0)
-	sess := session.New(t.TempDir(), logger)
-	sess.SpokenRole = "Tutor"
-	var sent bytes.Buffer
-	ch := agi.NewChannel(strings.NewReader("HANGUP\n200 result=-1 endpos=100\n"), &sent, logger)
-	audio := &pieces{paths: []string{"/tmp/c_00.sln", "/tmp/c_01.sln", "/tmp/c_02.sln"}}
-	if heard, err := playAudio(ch, audio); heard || err != nil {
-		t.Fatalf("heard=%v err=%v after hangup", heard, err)
-	}
-	if !audio.stopped || strings.Count(sent.String(), "STREAM FILE") != 1 {
-		t.Fatalf("stream not stopped at hangup: %q", sent.String())
-	}
-}
-
-func TestSpokenTranscriptIncludesOnlyPlayedReplies(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		logger := log.New(io.Discard, "", 0)
-		sess := session.New(t.TempDir(), logger)
-		sess.SpokenRole = "Психолог"
-		var sent bytes.Buffer
-		ch := agi.NewChannel(strings.NewReader("200 result=0\n200 result=0\n"), &sent, logger)
-		synth := playbackSynth{}
-		if fail {
-			synth.err = errors.New("unavailable")
-		}
-		playTTS(ch, sess, synth, "<soft>Повторите, пожалуйста.</soft>", logger)
-		if got := sess.ReadHistory(); (!fail && got != "Психолог: Повторите, пожалуйста.\n") || (fail && got != "") {
-			t.Errorf("incorrect spoken transcript: %q, synth failed=%v", got, fail)
-		}
-	}
-}
 
 func TestProfileSelectionAndSpeechGuard(t *testing.T) {
 	if id, err := selectedProfile(nil); err != nil || id != "" {
@@ -255,5 +109,75 @@ func TestLLMSpecsKeepSharedSettingsAndTaskOverrides(t *testing.T) {
 	dialog, report = dialogSpec(cfg), summarySpec(cfg)
 	if dialog.Retry.Timeout != 20*time.Second || report.Retry.Timeout != 10*time.Minute {
 		t.Fatalf("Codex task deadlines: dialog=%v report=%v", dialog.Retry.Timeout, report.Retry.Timeout)
+	}
+}
+
+// The log holds the caller's speech: a file others can read and this user
+// cannot narrow (someone else owns it) is refused, not written to.
+func TestLogThatCannotBeMadePrivateIsRefused(t *testing.T) {
+	cannot := func(*os.File) error { return os.ErrPermission }
+	for _, tc := range []struct {
+		name   string
+		mode   os.FileMode
+		narrow func(*os.File) error
+		ok     bool
+		want   os.FileMode
+	}{
+		{"readable by the group, owned by someone else", 0664, cannot, false, 0664},
+		{"already private, owned by someone else", 0200, cannot, true, 0200},
+		{"readable by everyone, own file", 0644, nil, true, 0600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "call.log")
+			if err := os.WriteFile(path, nil, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			var f *os.File
+			var err error
+			if tc.narrow == nil {
+				f, err = openLog(path)
+			} else {
+				f, err = openLogWith(path, tc.narrow)
+			}
+			if (err == nil) != tc.ok {
+				t.Fatalf("err=%v", err)
+			}
+			if f != nil {
+				_ = f.Close()
+			}
+			if info, _ := os.Stat(path); tc.narrow == nil && info.Mode().Perm() != tc.want {
+				t.Fatalf("mode %v", info.Mode().Perm())
+			}
+		})
+	}
+}
+
+// A value the parser refuses stops the call before the AGI is read, and before
+// the configured log is known: the reason goes to the default log, naming the
+// key and not the value. --check-profile only prints it.
+func TestUnloadableConfigurationIsLogged(t *testing.T) {
+	dir := t.TempDir()
+	env := filepath.Join(dir, ".env")
+	if err := os.WriteFile(env, []byte("MAX_RECORD_SECONDS=1k\nOPENROUTER_API_KEY=sk-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := startupLog
+	t.Cleanup(func() { startupLog = saved })
+	startupLog = filepath.Join(dir, "call.log")
+	if code := run([]string{"--check-profile", "german"}, env); code != 1 {
+		t.Fatalf("check exit %d", code)
+	}
+	if _, err := os.Stat(startupLog); !os.IsNotExist(err) {
+		t.Fatalf("--check-profile wrote the call log: %v", err)
+	}
+	if code := run(nil, env); code != 1 {
+		t.Fatalf("call exit %d", code)
+	}
+	got, err := os.ReadFile(startupLog)
+	if err != nil || !strings.Contains(string(got), "MAX_RECORD_SECONDS") || strings.Contains(string(got), "1k") || strings.Contains(string(got), "sk-secret") {
+		t.Fatalf("log %q %v", got, err)
 	}
 }
