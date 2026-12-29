@@ -129,15 +129,25 @@ and `summary_skill.md` to `/etc/german-trainer/` (root:asterisk 0640), adds
 the `.env` is edited, check a profile as the call will see it:
 
 ```bash
-sudo -u asterisk /usr/share/asterisk/agi-bin/german_trainer --check-profile german
+sudo -u asterisk /var/lib/asterisk/agi-bin/german_trainer --check-profile german
 ```
 
 ### 4. Build and deploy
+
+This is the manual, local installation. Production is deployed from the
+infrastructure repository instead, see
+[Production routing and recording](docs/profiles.md#production-routing-and-recording).
 
 ```bash
 task test      # optional: vet + race-enabled test suite
 task deploy    # build, install (no setuid), reload the dialplan
 ```
+
+The AGI directory is `/var/lib/asterisk/agi-bin`, the layout of Asterisk built
+from source. Asterisk from the Ubuntu packages reads
+`/usr/share/asterisk/agi-bin`: pass it as
+`task deploy AGI_DIR=/usr/share/asterisk/agi-bin` and use it in the commands of
+this file. `asterisk -rx "core show settings"` prints the right one.
 
 `task install` copies `german_trainer`, `send_recording` and the
 `deploy/german_trainer_agi` wrapper to the AGI directory, owned by root, group
@@ -152,7 +162,7 @@ the Asterisk user. Before switching:
 
 - move every path the old `.env` points into `/root` (prompts, Piper voice,
   `CLAUDE_BIN`, `HISTORY_DIR`) to a place the Asterisk user can read;
-- run `sudo -u asterisk /usr/share/asterisk/agi-bin/german_trainer --check-profile german`
+- run `sudo -u asterisk /var/lib/asterisk/agi-bin/german_trainer --check-profile german`
   (and the same for every ID in `PROFILE_IDS`);
 - change the dialplan to `AGI(german_trainer_agi)` and drop `Answer()` before
   it (see step 5). The `german_trainer_wrapper` copy can be removed after that.

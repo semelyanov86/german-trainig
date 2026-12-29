@@ -140,8 +140,26 @@ utterance.
 
 ## Production routing and recording
 
-The source of truth is the Ansible roles under `/data/server/ansible`, not
-`task deploy` or the repository's older dialplan example. The current 555 route
+Production is Asterisk 24 built from source in the systemd-nspawn container
+`phone` on `phone.itvolga.com`, since 2026-12-29. The source of truth is the
+Ansible roles under `/data/server/ansible` (`playbooks/13-phone.yml` with
+`inventory/phone.yml`), not `task deploy` or this repository's dialplan example.
+The Asterisk on the previous server is stopped and kept only for a rollback: do
+not deploy there. From `/data/server`:
+
+```bash
+task phone:trainer                                             # published main
+task phone:trainer -- -e german_trainer_force_rebuild=true     # rebuild the same commit
+task phone:trainer -- -e german_trainer_local_src=<worktree>   # unpublished tree
+```
+
+A deployment that installs new binaries restarts Asterisk and drops every call in
+progress: check `asterisk -rx "core show channels"` in the container first. The
+binaries and the wrappers are in `/var/lib/asterisk/agi-bin`, the configuration
+in `/etc/german-trainer`, the checkout in `/opt/german-trainer`, the recordings
+in `/var/spool/asterisk/monitor`.
+
+The current 555 route
 in `roles/asterisk/templates/extensions.conf.j2` calls
 `AGI(german_trainer_agi)` without an argument and calls `GoSub(sub-monitor,s,1)`.
 That subroutine starts `MixMonitor` and runs `send_recording_wrapper.sh` when

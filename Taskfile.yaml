@@ -1,7 +1,10 @@
 version: '3'
 
 vars:
-  AGI_DIR: /usr/share/asterisk/agi-bin
+  # "AGI Scripts directory" of `asterisk -rx "core show settings"`: this is the
+  # layout of Asterisk built from source, as in production. Asterisk from the
+  # Ubuntu packages needs `task install AGI_DIR=/usr/share/asterisk/agi-bin`.
+  AGI_DIR: /var/lib/asterisk/agi-bin
   ENV_DIR: /etc/german-trainer
   # HISTORY_DIR of .env.example: the parent of the per-call session directories
   HISTORY_DIR: /var/lib/german-trainer
