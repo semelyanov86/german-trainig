@@ -38,9 +38,11 @@ OPENROUTER_TTS_VOICE=voice-for-this-profile
 `LANGUAGE=de|ru` selects the transcript script guard, LLM history wrapper,
 and TTS expression-tag guide. `STT_LANGUAGE` controls Groq, polza and
 OpenRouter; it defaults to `LANGUAGE`. `CUSTOM_STT_LANGUAGE` separately
-controls the custom endpoint and also defaults to `STT_LANGUAGE` for a named
-profile. `auto` omits the language field. The German profile retains its old
-`CUSTOM_STT_LANGUAGE` value and defaults to `de` when absent. For a themed
+controls the custom engine and also defaults to `STT_LANGUAGE` for a named
+profile. `auto` omits the language field. The custom engine recognises German
+and Russian, so the field must match the language of the profile.
+The German profile retains its old `CUSTOM_STT_LANGUAGE` value and defaults to
+`de` when absent. For a themed
 profile, set both `THEMES_FILE` and `THEME_PROMPT` with `{theme}` at the desired
 insertion point. Without a themes file, `GREETING_PROMPT` is used directly.
 The silence, glitch and outage lines are fixed spoken fallbacks.
@@ -193,30 +195,35 @@ Each reply picks what fits the moment: a direct answer, an opinion, a short
 reaction, a factual follow-up, a story or a reflected feeling. Feelings are
 named only when the caller talks about experiences and the guess adds
 something; a question is optional. An explicit request for an opinion or
-advice is answered directly. Advice may also come as a short, possibly
-invented story about "someone who called before"; the AI never claims clinical
-practice, and admits the story is a composite if asked. Unsolicited advice is
-still avoided. Direct imminent danger overrides all of this, stories included.
-The warm opening uses informal Russian and identifies the
+advice is answered directly, and advice is given unasked where it helps
+(owner's decision, 2026-12-29). The persona is a cynical "bratan" (a blunt male buddy), with minimal
+friendliness, dark humour, slang and uncensored swearing; it mocks the
+situation, never pain, and stops when the caller asks. Advice may also come as
+a short, possibly invented story about "someone who called before"; the AI never
+claims clinical practice, and admits the story is a composite if asked. Direct
+imminent danger overrides all of this: no swearing, jokes, cynicism or stories
+there. The opening uses informal Russian and identifies the
 AI. It does not announce recording or the written report. The dialogue does
 not volunteer those technical details; it answers honestly if asked directly.
 
 `psychologist_summary_skill.md` generates only concise written suggestions;
 the application copies the complete recognized transcript directly. Emotional
-TTS tags remain enabled, with calm delivery and markup removed from history.
+TTS tags remain enabled, and markup is removed from history.
 One caller utterance can last seven minutes; the call still has at most 25 turns.
 
 Production settings are independent in
 `vault_german_trainer_psychologist_env`, rendered to
 `/etc/german-trainer/profiles/psychologist.env`. Engines, dialog/report models
-and STT remain independently configurable. Psychologist
-TTS uses our own Higgs server (`TTS_ENGINE=custom`, voice `female`), whose URL
-and token are inherited from the base `.env`; Russian text is read fine with its
-only declared language, `de-DE`. `TTS_FALLBACK_ENGINE=elevenlabs` keeps
-ElevenLabs `eleven_v3_conversational`, voice Sarah (`EXAVITQu4vr4xnSDxMaL`), as
-the voice of a call the server cannot take or fails in. `TTS_STYLE_TAGS=auto`
+and STT remain independently configurable. STT uses our own recognition servers
+(`STT_ENGINE=custom`, `CUSTOM_STT_LANGUAGE=ru`). Psychologist
+TTS uses our own Higgs server (`TTS_ENGINE=custom`, `CUSTOM_TTS_VOICE=male`),
+whose URL and token are inherited from the base `.env`; Russian text is read
+fine with its only declared language, `de-DE`. `TTS_FALLBACK_ENGINE=elevenlabs`
+keeps ElevenLabs `eleven_v3_conversational`, voice Callum
+(`N2lVS1w4EtoT3dr4eOWO`, male), as the voice of a call the server cannot take or
+fails in. `TTS_STYLE_TAGS=auto`
 enables the Higgs `<|category:name|>` tags and their Russian guide; tags reach
-synthesis and are removed from the transcript. The prompt uses feminine first-person forms.
+synthesis and are removed from the transcript. The prompt uses masculine first-person forms.
 Profile changes do not alter 555. The profile
 explicitly configures the same report recipient. 777 uses the existing MixMonitor/audio delivery subroutine,
 as requested. Deploy profile assets first, then the narrowly tagged
