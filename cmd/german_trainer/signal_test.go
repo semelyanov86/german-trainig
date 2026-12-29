@@ -37,7 +37,7 @@ func TestCallProcessHelper(t *testing.T) {
 		body, _ := io.ReadAll(req.Body)
 		reply := `{"choices":[{"message":{"content":"Antwort."},"finish_reason":"stop"}]}`
 		switch {
-		case req.URL.Path == "/transcribe":
+		case req.URL.Path == "/api/v1/transcribe":
 			reply = `{"text":"Ich bin heute müde."}`
 		case bytes.Contains(body, []byte("REPORT PROMPT")):
 			reply = `{"choices":[{"message":{"content":"Bericht."},"finish_reason":"stop"}]}`
@@ -116,7 +116,7 @@ func launchCall(t *testing.T, summary bool, extraEnv ...string) *callProcess {
 	}))
 	t.Cleanup(hook.Close)
 	env := fmt.Sprintf("HISTORY_DIR=%s\nLOG_FILE=%s\nSKILL_FILE=%s\nSUMMARY_SKILL_FILE=%s\nSUMMARY_ENABLED=%t\n"+
-		"NOTIFY_WEBHOOK_URL=%s\nLLM_ENGINE=openrouter\nLLM_SUMMARY_RETRIES=1\nSTT_ENGINE=custom\nCUSTOM_STT_URL=https://stt.invalid/transcribe\nTTS_ENGINE=piper\n",
+		"NOTIFY_WEBHOOK_URL=%s\nLLM_ENGINE=openrouter\nLLM_SUMMARY_RETRIES=1\nSTT_ENGINE=custom\nCUSTOM_STT_URLS=https://stt.invalid\nCUSTOM_STT_TOKEN=test\nTTS_ENGINE=piper\n",
 		history, filepath.Join(dir, "call.log"), filepath.Join(dir, "tutor.md"), filepath.Join(dir, "report.md"), summary, hook.URL)
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0600); err != nil {
 		t.Fatal(err)
@@ -211,7 +211,11 @@ func (p *callProcess) finished(state *os.ProcessState) {
 		p.t.Fatalf("no orderly exit (%q, %v)\n%s", code, err, p.log())
 	}
 	entries, _ := os.ReadDir(filepath.Join(p.dir, "history"))
-	if len(entries) != 0 {
+	for _, e := range entries {
+		// The lock files of the request limit stay, and hold nothing.
+		if info, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".lock") && info.Size() == 0 {
+			continue
+		}
 		p.t.Fatalf("session files left: %v", entries)
 	}
 	if !strings.Contains(p.log(), "Cleanup complete") {

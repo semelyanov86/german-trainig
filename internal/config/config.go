@@ -78,30 +78,28 @@ type Config struct {
 	TTSStyleTags        string // grok|gemini|elevenlabs|yandex|higgs|off|auto (see tts.DialectFor)
 	ThemesFile          string
 
-	// The "custom" TTS engine: our own Higgs server, which streams PCM as
-	// NDJSON and reserves a place per call (see internal/tts/custom.go).
-	CustomTTSURL      string // CUSTOM_TTS_URL, base URL without the /api path
-	CustomTTSToken    string // CUSTOM_TTS_TOKEN, bearer token
-	CustomTTSVoice    string // CUSTOM_TTS_VOICE, female (default) or male
-	CustomTTSLanguage string // CUSTOM_TTS_LANGUAGE, de-DE (default, the only one served)
+	// The "custom" TTS engine: our own server, which streams PCM as NDJSON and
+	// reserves a place per call (see internal/tts/custom.go).
+	CustomTTSURL         string // CUSTOM_TTS_URL, base URL without the /api path
+	CustomTTSToken       string // CUSTOM_TTS_TOKEN, bearer token
+	CustomTTSVoice       string // CUSTOM_TTS_VOICE, female (default) or male
+	CustomTTSLanguage    string // CUSTOM_TTS_LANGUAGE, de-DE (default, the only one served)
+	CustomTTSMaxParallel int    // CUSTOM_TTS_MAX_PARALLEL, requests at once across all calls
 
 	// TTS fallback. When the custom engine has no place for a call or fails in
 	// the middle of one, the rest of the call speaks through this engine.
 	TTSFallbackEngine string // TTS_FALLBACK_ENGINE, empty: no fallback
 
-	// The "custom" STT engine: any OpenAI-compatible audio/transcriptions
-	// endpoint, described entirely by config. In production this is the
-	// self-hosted whisper.cpp server, and keeping every detail here is the point
-	// — moving to another host or model must not need a rebuild.
-	CustomSTTURL      string        // CUSTOM_STT_URL, the full URL
-	CustomSTTAPIKey   string        // CUSTOM_STT_API_KEY, empty: no Authorization header
-	CustomSTTModel    string        // CUSTOM_STT_MODEL, empty: field not sent
-	CustomSTTLanguage string        // CUSTOM_STT_LANGUAGE, "auto": field not sent
-	CustomSTTTimeout  time.Duration // CUSTOM_STT_TIMEOUT, whole seconds
+	// The "custom" STT engine: our own two recognition servers, equal and
+	// updated one at a time (see internal/stt/custom.go).
+	CustomSTTURLs        []string      // CUSTOM_STT_URLS (comma-separated), base URLs without the /api path
+	CustomSTTToken       string        // CUSTOM_STT_TOKEN, one bearer token for both; not the TTS one
+	CustomSTTLanguage    string        // CUSTOM_STT_LANGUAGE, "auto": field not sent
+	CustomSTTTimeout     time.Duration // CUSTOM_STT_TIMEOUT, whole seconds for one recording
+	CustomSTTMaxParallel int           // CUSTOM_STT_MAX_PARALLEL, requests at once across all calls
 
-	// STT fallback. One host with one GPU is a single point of failure, so a
-	// failed transcription can be retried on a hosted engine instead of costing
-	// the turn.
+	// STT fallback: a failed transcription can be retried on a hosted engine
+	// instead of costing the turn.
 	STTFallbackEngine  string        // STT_FALLBACK_ENGINE, empty: no fallback
 	STTFallbackTimeout time.Duration // STT_FALLBACK_TIMEOUT, whole seconds
 
@@ -174,8 +172,8 @@ func defaultModel(engine, polzaModel string) string {
 	return polzaModel
 }
 
-// splitModels parses a comma-separated model list, dropping blanks.
-func splitModels(v string) []string {
+// splitList parses a comma-separated list, dropping blanks.
+func splitList(v string) []string {
 	var out []string
 	for _, part := range strings.Split(v, ",") {
 		if m := strings.TrimSpace(part); m != "" {
@@ -335,7 +333,7 @@ func set(cfg *Config, key, val string) error {
 	var err error
 	switch key {
 	case "PROFILE_IDS":
-		cfg.ProfileIDs = splitModels(val)
+		cfg.ProfileIDs = splitList(val)
 	case "LANGUAGE":
 		cfg.Language = val
 	case "STT_LANGUAGE":
@@ -405,6 +403,8 @@ func set(cfg *Config, key, val string) error {
 		cfg.CustomTTSVoice = val
 	case "CUSTOM_TTS_LANGUAGE":
 		cfg.CustomTTSLanguage = val
+	case "CUSTOM_TTS_MAX_PARALLEL":
+		cfg.CustomTTSMaxParallel, err = intIn(key, val, 1, maxParallel)
 	case "YANDEX_TOKEN":
 		cfg.YandexToken = val
 	case "YANDEX_AUTH_TYPE":
@@ -459,12 +459,12 @@ func set(cfg *Config, key, val string) error {
 		cfg.OpenRouterTTSVoice = val
 	case "OPENROUTER_TTS_FORMAT":
 		cfg.OpenRouterTTSFormat = val
-	case "CUSTOM_STT_URL":
-		cfg.CustomSTTURL = val
-	case "CUSTOM_STT_API_KEY":
-		cfg.CustomSTTAPIKey = val
-	case "CUSTOM_STT_MODEL":
-		cfg.CustomSTTModel = val
+	case "CUSTOM_STT_URLS":
+		cfg.CustomSTTURLs = splitList(val)
+	case "CUSTOM_STT_TOKEN":
+		cfg.CustomSTTToken = val
+	case "CUSTOM_STT_MAX_PARALLEL":
+		cfg.CustomSTTMaxParallel, err = intIn(key, val, 1, maxParallel)
 	case "CUSTOM_STT_LANGUAGE":
 		cfg.CustomSTTLanguage = val
 	case "CUSTOM_STT_TIMEOUT":
@@ -500,9 +500,9 @@ func set(cfg *Config, key, val string) error {
 	case "LLM_DIALOG_FALLBACK_MODELS":
 		// A present-but-empty key means "no fallback", which is why this is
 		// a non-nil empty slice: nil selects the built-in chain below.
-		cfg.LLMDialogFallbackModels = append([]string{}, splitModels(val)...)
+		cfg.LLMDialogFallbackModels = append([]string{}, splitList(val)...)
 	case "LLM_SUMMARY_FALLBACK_MODELS":
-		cfg.LLMSummaryFallbackModels = append([]string{}, splitModels(val)...)
+		cfg.LLMSummaryFallbackModels = append([]string{}, splitList(val)...)
 	case "LLM_DIALOG_RETRIES":
 		cfg.LLMDialogRetries, err = intIn(key, val, 0, maxRetries)
 	case "LLM_SUMMARY_RETRIES":
@@ -520,8 +520,9 @@ func set(cfg *Config, key, val string) error {
 // Upper bounds of the numeric keys. 0 keeps its historical meaning, "use the
 // built-in default" (or, for MAX_TOKENS, "do not send the field").
 const (
-	maxTokens  = 1000000
-	maxRetries = 10
+	maxTokens   = 1000000
+	maxRetries  = 10
+	maxParallel = 64
 )
 
 // DefaultLogFile is the log without LOG_FILE.
@@ -572,9 +573,8 @@ func defaults(cfg *Config) {
 	cfg.LLMDialogFallbackModels = resolveFallbacks(cfg.LLMDialogEngine, cfg.LLMDialogFallbackModels, cfg.LLMModel)
 	cfg.LLMSummaryFallbackModels = resolveFallbacks(cfg.LLMSummaryEngine, cfg.LLMSummaryFallbackModels, cfg.LLMSummaryModel)
 
-	// STT defaults. German is spelled out rather than left to the endpoint so a
-	// different server gets told explicitly; CUSTOM_STT_LANGUAGE=auto omits the
-	// field and lets the endpoint decide.
+	// STT defaults. The language is spelled out rather than left to the server;
+	// CUSTOM_STT_LANGUAGE=auto omits the field.
 	if cfg.Language == "" {
 		cfg.Language = "de"
 	}
@@ -584,10 +584,17 @@ func defaults(cfg *Config) {
 	if cfg.CustomSTTLanguage == "" {
 		cfg.CustomSTTLanguage = cfg.STTLanguage
 	}
-	// Longer than the self-hosted server's own 25s cut-off, so its error reaches
-	// the log instead of our own anonymous timeout.
+	// Two requests of 15s: one server that swallows the recording still leaves
+	// the other its full time.
 	if cfg.CustomSTTTimeout == 0 {
 		cfg.CustomSTTTimeout = 30 * time.Second
+	}
+	// What was agreed with the services, which also carry live calls of others.
+	if cfg.CustomSTTMaxParallel == 0 {
+		cfg.CustomSTTMaxParallel = 4
+	}
+	if cfg.CustomTTSMaxParallel == 0 {
+		cfg.CustomTTSMaxParallel = 2
 	}
 	// The fallback engine runs after the primary already spent its budget, so it
 	// gets a tighter cap than its own default (60s on openrouter/polza): measured

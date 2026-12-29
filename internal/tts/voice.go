@@ -59,7 +59,7 @@ func (a *fileAudio) Stop()           {}
 // once and for good, the rule of our own TTS service: a call keeps one voice whenever it
 // can, and a caller who already heard the fallback is not switched back and
 // forth between turns. A reply the service rejected (400/413) or that its
-// model broke off twice is a problem of that reply, not of the service: only
+// model kept breaking off is a problem of that reply, not of the service: only
 // that reply goes through the fallback.
 type Voice struct {
 	primary, fallback       speaker

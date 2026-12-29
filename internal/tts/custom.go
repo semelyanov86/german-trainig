@@ -12,30 +12,35 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"german-trainer/internal/httpx"
+	"german-trainer/internal/slots"
 )
 
-// The custom engine is our own Higgs TTS server (contract:
-// docs/integrations/tts-higgs.md in its repository). Three rules shape it:
+// The custom engine is our own TTS server. The rules that shape this file:
 //
 //   - A call holds a place on the server from its first reply to its hangup
 //     (PUT/DELETE /api/v1/sessions/{id}). A call that gets no place speaks
-//     entirely through the fallback; a call that has one is never refused
-//     for load.
+//     entirely through the fallback.
 //   - Audio streams as NDJSON: a start line, base64 PCM lines, an end line.
-//     A reply counts as delivered only if the end line says complete with
-//     reason "eos" and its sample count matches what arrived; anything else
-//     broke off and is requested again, once.
-//   - HTTP 200 arrives together with the first audio, so every failure before
-//     the caller hears anything is a plain HTTP error the fallback can absorb.
+//     A reply counts as delivered only if the end line says complete, its
+//     sample count matches what arrived and nothing follows it; anything else
+//     broke off and is requested again, up to three times.
+//   - Errors before the first audio are plain HTTP errors. 502, 503, 504 and a
+//     failed connection are worth a retry after a pause; anything else is the
+//     request's or the configuration's fault and is not repeated.
+//   - There is one server and no second address: after the retries the
+//     fallback engine speaks.
+//   - The server also carries live phone calls of others, so the requests
+//     running at once are limited across all calls of this machine.
 //
-// The server's own Go decoder lives in an internal package of its repository
-// and cannot be imported from this module, so the same rules are implemented
-// here.
+// Neither the text of a reply nor an error body is ever part of a log line or
+// an error: both can hold what a person said.
 const (
 	// Asterisk starts playing once this much audio is buffered. The server
 	// generates about twice as fast as real time, so while one piece plays
@@ -44,12 +49,18 @@ const (
 	// A later piece waits for at least this much audio unless the reply is
 	// over: a server stall is better heard as one pause than as many seams.
 	customMinPiece       = phoneRate / 2
+	customConnectTimeout = 5 * time.Second
 	customSessionTimeout = 3 * time.Second
-	// The server forgets a place after 5 minutes without a request; one caller
-	// utterance on the psychologist line can take seven.
-	customKeepaliveEvery = time.Minute
-	customKeepaliveIdle  = 2 * time.Minute
 	customMaxLine        = 4 << 20
+	customProtocol       = 1
+	// customAttempts bounds the requests for one reply before playback.
+	customAttempts = 3
+	// customMaxText is the longest text of one request, in characters. The
+	// server's other limit, 10000 bytes, is four bytes a character: no text
+	// within the first limit exceeds it.
+	customMaxText = 2500
+	// defaultCustomParallel is the number of requests agreed with the service.
+	defaultCustomParallel = 2
 	// customMaxQueued bounds the 8 kHz audio waiting to be played, 1.9 MB.
 	// The server runs at about twice real time, so a reply queues about as
 	// much audio as it has played: only a reply over four minutes reaches the
@@ -63,12 +74,11 @@ const (
 // customTimings are the stream's timers. Each client keeps its own copy, so a
 // test can shorten them without touching a stream another test left running.
 type customTimings struct {
-	// The server sends its first audio within 3s or answers engine_timeout,
-	// and replies of a session wait at most 5s in its queue. The same budget
-	// covers the response headers and the first audio after them.
+	// header bounds the wait for the start line, the response headers
+	// included. The first audio usually comes 0.4-0.6s after the request.
 	header time.Duration
-	// The server ends a reply with engine_stall after 3s without audio. Only
-	// lines that carry audio count: a stream of empty lines is a stall too.
+	// idle bounds the pause between two lines. Only the start line and lines
+	// that carry audio count: a stream of empty lines is a stall too.
 	idle time.Duration
 	// total bounds the time spent waiting for the server. The time the reader
 	// stays paused because the caller has not caught up with the audio is not
@@ -79,14 +89,31 @@ type customTimings struct {
 	endGrace time.Duration
 	// An error reply's body is read for its code alone, within this time.
 	errorBody time.Duration
+	// retryPause is the pause before the second request for a reply, doubled
+	// before the third; the server's Retry-After may lengthen it. A longer
+	// Retry-After than retryAfterMax ends the retries: the caller is listening
+	// to hold music, and the fallback can speak now.
+	retryPause, retryAfterMax time.Duration
+	// retryBudget is how long after the first request another may still start.
+	retryBudget time.Duration
+	// slotWait is how long a reply waits for the other calls of this machine.
+	slotWait time.Duration
+	// The server forgets a place after 5 minutes without a request; one caller
+	// utterance on the psychologist line can take seven.
+	keepalive time.Duration
 }
 
 var customDefaultTimings = customTimings{
-	header:    15 * time.Second,
-	idle:      10 * time.Second,
-	total:     2 * time.Minute,
-	endGrace:  2 * time.Second,
-	errorBody: 5 * time.Second,
+	header:        10 * time.Second,
+	idle:          8 * time.Second,
+	total:         5 * time.Minute,
+	endGrace:      2 * time.Second,
+	errorBody:     5 * time.Second,
+	retryPause:    300 * time.Millisecond,
+	retryAfterMax: 3 * time.Second,
+	retryBudget:   12 * time.Second,
+	slotWait:      10 * time.Second,
+	keepalive:     time.Minute,
 }
 
 // customRates are the sample rates the stream may declare: the phone rate
@@ -98,14 +125,20 @@ var customRates = map[int]bool{8000: true, 16000: true, 24000: true, 48000: true
 var errStopped = errors.New("tts reply stopped")
 
 // customError is a failure of the custom TTS service. phrase marks a problem
-// of one reply (a rejected request, a reply the model broke off twice) as
+// of one reply (a rejected request, a reply the model kept breaking off) as
 // opposed to a failure of the service, which ends its use for the call.
 type customError struct {
 	status int    // HTTP status, 0 when the failure came without one
 	code   string // service error code or end reason, identifier characters only
 	phrase bool
 	broke  bool // the reply was streaming when it failed: request it again
-	msg    string
+	// retry marks a refusal before the first audio that may pass: the reply is
+	// requested again after a pause, at least retryAfter long.
+	retry      bool
+	retryAfter time.Duration
+	// final marks a stream no repetition can mend (another protocol version).
+	final bool
+	msg   string
 }
 
 func (e *customError) Error() string {
@@ -142,18 +175,49 @@ func errorCode(body []byte) string {
 	return e.Error.Code
 }
 
+// mayPass reports whether a refused request is worth repeating. A call without
+// a place (no_capacity) would only be refused again, and a 4xx is about the
+// request or the key.
+func mayPass(status int, code string) bool {
+	return status >= 500 && code != "no_capacity"
+}
+
+// retryAfter reads the Retry-After header: whole seconds or a date.
+func retryAfter(header http.Header) time.Duration {
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if n, err := strconv.Atoi(value); err == nil && n > 0 {
+		if n > 3600 {
+			n = 3600
+		}
+		return time.Duration(n) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		if d := time.Until(at); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 type customClient struct {
 	cfg     Config
 	logger  *log.Logger
 	http    *http.Client
 	timing  customTimings
+	slots   *slots.Pool
 	session *customSession // nil when the call holds no place
 	replies int
 }
 
 func newCustomClient(cfg Config, logger *log.Logger) *customClient {
 	cfg.CustomURL = strings.TrimRight(strings.TrimSpace(cfg.CustomURL), "/")
-	return &customClient{cfg: cfg, logger: logger, http: httpx.NewClient(), timing: customDefaultTimings}
+	cfg.CustomToken = strings.TrimSpace(cfg.CustomToken)
+	parallel := cfg.CustomParallel
+	if parallel <= 0 {
+		parallel = defaultCustomParallel
+	}
+	return &customClient{cfg: cfg, logger: logger, http: httpx.NewIPv4Client(customConnectTimeout),
+		timing: customDefaultTimings, slots: slots.New(cfg.LockDir, "tts", parallel, logger)}
 }
 
 var callIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
@@ -170,6 +234,9 @@ func sessionID(cfg Config) string {
 func (c *customClient) request(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
 	if c.cfg.CustomURL == "" {
 		return nil, &customError{msg: "CUSTOM_TTS_URL is not set"}
+	}
+	if c.cfg.CustomToken == "" {
+		return nil, &customError{msg: "CUSTOM_TTS_TOKEN is not set"}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.cfg.CustomURL+path, bytes.NewReader(body))
 	if err != nil {
@@ -205,25 +272,34 @@ func (c *customClient) sessionCall(method, id string) error {
 	if err != nil {
 		code = "unreadable_error"
 	}
-	return &customError{status: resp.StatusCode, code: code}
+	return &customError{status: resp.StatusCode, code: code, msg: accessHint(resp.StatusCode)}
 }
 
 func transportError(err error) string {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	switch {
+	case httpx.NotConnected(err):
+		return httpx.StripURL(err).Error() + " (" + httpx.AllowListHint + ")"
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		return "timeout"
 	}
 	return httpx.StripURL(err).Error()
 }
 
+// accessHint names the setting behind a refused access.
+func accessHint(status int) string {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return "access refused, check CUSTOM_TTS_TOKEN"
+	}
+	return ""
+}
+
 // customSession is the call's place on the server.
 type customSession struct {
-	client  *customClient
-	id      string
-	mu      sync.Mutex
-	lastUse time.Time
-	done    chan struct{}
-	wg      sync.WaitGroup
-	once    sync.Once
+	client *customClient
+	id     string
+	done   chan struct{}
+	wg     sync.WaitGroup
+	once   sync.Once
 }
 
 func (c *customClient) openSession(id string) (*customSession, error) {
@@ -232,40 +308,26 @@ func (c *customClient) openSession(id string) (*customSession, error) {
 		return nil, err
 	}
 	c.logger.Printf("Custom TTS session %s opened in %v", id, time.Since(start).Round(time.Millisecond))
-	s := &customSession{client: c, id: id, lastUse: time.Now(), done: make(chan struct{})}
+	s := &customSession{client: c, id: id, done: make(chan struct{})}
 	s.wg.Add(1)
 	go s.keepalive()
 	return s, nil
 }
 
-func (s *customSession) touch() {
-	s.mu.Lock()
-	s.lastUse = time.Now()
-	s.mu.Unlock()
-}
-
-// keepalive renews the place while the caller talks for a long time. Every
-// reply renews it as well, so on an ordinary call this never sends anything.
+// keepalive renews the place once a minute, whether or not the call speaks: a
+// caller can talk for longer than the server keeps a silent place.
 func (s *customSession) keepalive() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(customKeepaliveEvery)
+	ticker := time.NewTicker(s.client.timing.keepalive)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
 		case <-ticker.C:
-			s.mu.Lock()
-			idle := time.Since(s.lastUse)
-			s.mu.Unlock()
-			if idle < customKeepaliveIdle {
-				continue
-			}
 			if err := s.client.sessionCall(http.MethodPut, s.id); err != nil {
 				s.client.logger.Printf("WARN Custom TTS session renewal failed: %v", err)
-				continue
 			}
-			s.touch()
 		}
 	}
 }
@@ -283,8 +345,8 @@ func (s *customSession) close() {
 	})
 }
 
-// customSpeaker filters a reply and streams it, requesting it once more if it
-// broke off before the caller heard any of it.
+// customSpeaker filters a reply and streams it, requesting it again if it was
+// refused for the moment or broke off before the caller heard any of it.
 type customSpeaker struct {
 	client        *customClient
 	dialect       Dialect
@@ -297,24 +359,146 @@ func (s *customSpeaker) speak(ctx context.Context, text string) (Audio, error) {
 	if err != nil {
 		return &fileAudio{}, err
 	}
+	parts := splitText(stripReserved(clean))
+	if len(parts) == 0 {
+		return &fileAudio{}, errNothingToSpeak
+	}
+	audio, err := s.request(ctx, parts[0])
+	if err != nil || len(parts) == 1 {
+		return audio, err
+	}
+	return &chainedAudio{current: audio, rest: parts[1:],
+		open: func(part string) (Audio, error) { return s.request(ctx, part) }}, nil
+}
+
+// request streams one text, up to customAttempts times.
+func (s *customSpeaker) request(ctx context.Context, text string) (Audio, error) {
+	timing := s.client.timing
+	start, pause := time.Now(), timing.retryPause
 	for attempt := 1; ; attempt++ {
-		audio, err := s.client.stream(ctx, clean)
+		audio, err := s.client.stream(ctx, text)
 		if err == nil {
 			return audio, nil
 		}
-		if ctx.Err() != nil {
-			return &fileAudio{files: filesOf(audio)}, err
-		}
+		failed := &fileAudio{files: filesOf(audio)}
 		var failure *customError
-		// Only a reply that started streaming is requested again: an HTTP
-		// or connection error before the first audio is the service's
-		// answer, and the caller is waiting on hold music for the fallback.
-		if attempt == 2 || !errors.As(err, &failure) || !failure.broke {
-			return &fileAudio{files: filesOf(audio)}, err
+		if ctx.Err() != nil || attempt == customAttempts || !errors.As(err, &failure) || (!failure.broke && !failure.retry) {
+			return failed, err
 		}
-		s.logger.Printf("WARN Custom TTS reply broke off before playback (%v), requesting it again", err)
+		wait := pause
+		if failure.retryAfter > wait {
+			wait = failure.retryAfter
+		}
+		if wait > timing.retryAfterMax || time.Since(start)+wait > timing.retryBudget {
+			return failed, err
+		}
+		s.logger.Printf("WARN Custom TTS attempt %d of %d failed before playback (%v), next in %v", attempt, customAttempts, err, wait)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return failed, err
+		case <-timer.C:
+		}
+		pause *= 2
 	}
 }
+
+// reservedPattern matches the sequence that opens a control tag of the server,
+// with the whole tag where there is one.
+var reservedPattern = regexp.MustCompile(`<\|(?:[a-z_]+:[a-z_]+\|>)?`)
+
+// stripReserved removes every "<|" that does not open a tag. Tags the server
+// does not know are gone by now: the dialect's filter only lets known ones
+// through, but it sees whole tags, and a lone "<|" in the text of a reply would
+// have the server reject it.
+func stripReserved(text string) string {
+	for {
+		clean := reservedPattern.ReplaceAllStringFunc(text, func(m string) string {
+			if m == "<|" {
+				return ""
+			}
+			return m
+		})
+		if clean == text {
+			return text
+		}
+		text = clean // a removal can bring the halves of another one together
+	}
+}
+
+// splitText cuts a text into parts the server accepts, at the end of a sentence
+// where there is one, else between words. Parts without a letter or a digit
+// are dropped: the server rejects them, and there is nothing to hear in them.
+func splitText(text string) []string {
+	var parts []string
+	add := func(part []rune) {
+		p := strings.TrimSpace(string(part))
+		if strings.IndexFunc(PlainText(p), func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 {
+			parts = append(parts, p)
+		}
+	}
+	rest := []rune(strings.TrimSpace(text))
+	for len(rest) > customMaxText {
+		cut, word := 0, 0
+		for i := customMaxText; i > 0 && cut == 0; i-- {
+			if !unicode.IsSpace(rest[i]) {
+				continue
+			}
+			if word == 0 {
+				word = i
+			}
+			if strings.ContainsRune(".!?…", rest[i-1]) {
+				cut = i
+			}
+		}
+		if cut == 0 {
+			cut = word
+		}
+		if cut == 0 {
+			cut = customMaxText
+		}
+		add(rest[:cut])
+		rest = rest[cut:]
+	}
+	add(rest)
+	return parts
+}
+
+// chainedAudio plays the parts of a text too long for one request one after
+// another. The next part is requested when the one before it is over, so a
+// caller who hangs up early costs no more than that. Like every Audio it has
+// one consumer.
+type chainedAudio struct {
+	current Audio
+	rest    []string
+	open    func(part string) (Audio, error)
+	past    []string // files of the parts already over
+}
+
+func (a *chainedAudio) Next() (string, error) {
+	for {
+		path, err := a.current.Next()
+		if path != "" || err != nil || len(a.rest) == 0 {
+			return path, err
+		}
+		part := a.rest[0]
+		a.rest = a.rest[1:]
+		next, err := a.open(part)
+		a.past = append(a.past, a.current.Files()...)
+		a.current = next
+		if err != nil {
+			a.rest = nil
+			return "", err
+		}
+	}
+}
+
+func (a *chainedAudio) Files() []string {
+	return append(append([]string(nil), a.past...), a.current.Files()...)
+}
+
+func (a *chainedAudio) Stop() { a.current.Stop() }
 
 func filesOf(a Audio) []string {
 	if a == nil {
@@ -337,14 +521,19 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 	if err != nil {
 		return nil, &customError{msg: "encode request"}
 	}
+	release, err := c.slot(ctx)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
+	// over ends the request: its context, and then its slot.
+	over := func() { cancel(); release() }
 	req, err := c.request(ctx, http.MethodPost, "/api/v1/speech", payload)
 	if err != nil {
-		cancel()
+		over()
 		return nil, err
 	}
 	if c.session != nil {
-		c.session.touch()
 		req.Header.Set("X-TTS-Session", c.session.id)
 		req.Header.Set("X-Request-Id", fmt.Sprintf("%s-%d", c.session.id, c.replies))
 	}
@@ -352,8 +541,8 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		clock.stop()
-		cancel()
-		return nil, &customError{msg: transportError(err)}
+		over()
+		return nil, &customError{code: clock.reason(), msg: transportError(err), retry: !errors.Is(err, httpx.ErrRedirect)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The code is all that is read of an error reply, and not for long:
@@ -364,12 +553,13 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		guard.Stop()
 		httpx.Close(resp.Body)
-		cancel()
+		over()
 		status, code := resp.StatusCode, errorCode(body)
 		if readErr != nil {
 			code = "unreadable_error"
 		}
-		return nil, &customError{status: status, code: code, phrase: status == 400 || status == 413}
+		return nil, &customError{status: status, code: code, phrase: status == 400 || status == 413,
+			retry: mayPass(status, code), retryAfter: retryAfter(resp.Header), msg: accessHint(status)}
 	}
 	a := &liveAudio{ctx: ctx, base: c.cfg.audioBase(), cancel: cancel, clock: clock, maxQueued: customMaxQueued}
 	a.cond = sync.NewCond(&a.mu)
@@ -386,7 +576,7 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 		}
 		var failure *customError
 		if errors.As(err, &failure) {
-			failure.broke = true
+			failure.broke = !failure.final
 			// A timer cancelled the read: name the cause, not its symptom.
 			if cause := clock.reason(); cause != "" && failure.code == "read_error" {
 				failure.code, failure.msg = cause, map[string]string{
@@ -399,7 +589,7 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 			c.logger.Printf("Custom TTS took %v for %.1fs of audio", time.Since(start).Round(time.Millisecond), float64(a.produced())/phoneRate)
 		}
 		httpx.Close(resp.Body)
-		cancel()
+		over()
 	}()
 	if err := a.waitReady(); err != nil {
 		a.Stop()
@@ -415,6 +605,17 @@ func (c *customClient) stream(ctx context.Context, text string) (Audio, error) {
 	a.mu.Unlock()
 	c.logger.Printf("Custom TTS ready to play in %v", time.Since(start).Round(time.Millisecond))
 	return a, nil
+}
+
+// slot waits for one of the requests this machine may have running at once.
+func (c *customClient) slot(ctx context.Context) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timing.slotWait)
+	defer cancel()
+	release, err := c.slots.Acquire(ctx)
+	if err != nil {
+		return nil, &customError{code: "local_limit", msg: "no free request slot on this machine"}
+	}
+	return release, nil
 }
 
 // trailingData reads what follows the end line, for at most grace. The reply
@@ -584,6 +785,7 @@ type liveAudio struct {
 
 type customLine struct {
 	Type       string `json:"type"`
+	Protocol   int    `json:"protocol"`
 	Encoding   string `json:"encoding"`
 	SampleRate int    `json:"sample_rate"`
 	Channels   int    `json:"channels"`
@@ -594,9 +796,8 @@ type customLine struct {
 }
 
 // produce reads the NDJSON stream up to its end line and checks that the reply
-// arrived whole: exactly one start line before any audio, an end line,
-// complete with reason "eos", and exactly as many samples as the end line
-// counts. It returns at the end line, so the reply is delivered without
+// arrived whole: exactly one start line of the known protocol before any audio,
+// an end line that says complete, and exactly as many samples as it counts. It returns at the end line, so the reply is delivered without
 // waiting for the server to close the stream.
 func (a *liveAudio) produce(reader *bufio.Reader) error {
 	var resampler *decimator
@@ -623,6 +824,9 @@ func (a *liveAudio) produce(reader *bufio.Reader) error {
 				// the samples it holds back: a click and a gap.
 				return &customError{msg: "second start line"}
 			}
+			if m.Protocol != customProtocol {
+				return &customError{final: true, msg: fmt.Sprintf("unsupported stream protocol %d", m.Protocol)}
+			}
 			if m.Encoding != "pcm_s16le" || m.Channels != 1 {
 				encoding := m.Encoding
 				if !identifier.MatchString(encoding) {
@@ -637,6 +841,7 @@ func (a *liveAudio) produce(reader *bufio.Reader) error {
 				return &customError{msg: err.Error()}
 			}
 			limit = customMaxReplySeconds * m.SampleRate
+			a.clock.heard()
 		case "audio":
 			if resampler == nil {
 				return &customError{msg: "audio before the start line"}
@@ -656,7 +861,7 @@ func (a *liveAudio) produce(reader *bufio.Reader) error {
 				return err
 			}
 		case "end":
-			if !m.Complete || m.Reason != "eos" {
+			if !m.Complete {
 				reason := m.Reason
 				if !identifier.MatchString(reason) {
 					reason = "unknown"

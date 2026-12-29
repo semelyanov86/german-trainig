@@ -16,7 +16,7 @@ import (
 
 func TestProfileLanguageForEveryEngine(t *testing.T) {
 	for _, lang := range []string{"de", "ru"} {
-		cfg := Config{Language: lang, CustomSTTLanguage: lang, CustomSTTURL: "http://localhost/transcribe"}
+		cfg := Config{Language: lang, CustomSTTLanguage: lang, CustomSTTURLs: []string{"http://localhost"}}
 		for _, engine := range []string{"groq", "polza", "openrouter", "custom"} {
 			spec, ok := specFor(engine, cfg)
 			if !ok || spec.language != lang {
@@ -84,7 +84,7 @@ func TestMultipartLanguage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, lang := range []string{"de", "ru", "auto"} {
-		spec := customSpec(Config{CustomSTTLanguage: lang})
+		spec := groqSpec(Config{Language: lang})
 		f, err := buildForm(wav, spec)
 		if err != nil {
 			t.Fatal(err)

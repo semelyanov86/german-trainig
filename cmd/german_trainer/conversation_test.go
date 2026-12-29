@@ -43,7 +43,7 @@ func TestGoodbyeDoesNotHangUp(t *testing.T) {
 			}
 			t.Setenv("PATH", dir)
 			base := filepath.Join(dir, ".env")
-			settings := fmt.Sprintf("PROFILE_IDS=psychologist\nHISTORY_DIR=%s\nLLM_ENGINE=openrouter\nSTT_ENGINE=custom\nCUSTOM_STT_URL=https://stt.invalid/transcribe\nTTS_ENGINE=piper\n", dir)
+			settings := fmt.Sprintf("PROFILE_IDS=psychologist\nHISTORY_DIR=%s\nLLM_ENGINE=openrouter\nSTT_ENGINE=custom\nCUSTOM_STT_URLS=https://stt.invalid\nCUSTOM_STT_TOKEN=test\nTTS_ENGINE=piper\n", dir)
 			// Old production settings must load, but must not restore auto-hangup.
 			scenario := fmt.Sprintf("LANGUAGE=%s\nSKILL_FILE=%s\nGREETING_PROMPT=Hello\nSILENCE_PROMPT=Speak\nSILENCE_LINE=Speak\nGLITCH_LINE=Repeat\nOUTAGE_LINE=Unavailable\nHISTORY_ROLE=Assistant\nSUMMARY_ENABLED=false\nLOG_UTTERANCES=false\nFAREWELL_MODE=%s\nFAREWELL_PHRASES=%s\nFAREWELL_LINE=Goodbye\n", tc.language, prompt, tc.mode, tc.phrases)
 			if err := os.WriteFile(base, []byte(settings+scenario), 0600); err != nil {
@@ -68,7 +68,7 @@ func TestGoodbyeDoesNotHangUp(t *testing.T) {
 			http.DefaultTransport = conversationTransport(func(req *http.Request) (*http.Response, error) {
 				var body []byte
 				switch {
-				case req.URL.Path == "/transcribe":
+				case req.URL.Path == "/api/v1/transcribe":
 					if transcriptions >= len(tc.utterances) {
 						t.Fatal("unexpected transcription after caller hangup")
 					}
@@ -135,10 +135,7 @@ func (c *conversationChannel) Write(p []byte) (int, error) {
 		if c.recordings > c.utterances {
 			reply = "HANGUP\n200 result=-1 endpos=0\n"
 		} else {
-			path := strings.Fields(command)[2] + ".wav"
-			if err := os.WriteFile(path, []byte("test audio"), 0600); err != nil {
-				c.t.Fatal(err)
-			}
+			writeWAV(c.t, strings.Fields(command)[2]+".wav", 16000)
 			reply = "200 result=0 endpos=16000\n"
 		}
 	case strings.HasPrefix(command, "STREAM FILE "):

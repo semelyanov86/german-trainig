@@ -2,13 +2,16 @@
 package httpx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -32,6 +35,38 @@ func NoRedirects(req *http.Request, _ []*http.Request) error {
 func NewClient() *http.Client {
 	return &http.Client{CheckRedirect: NoRedirects}
 }
+
+// NewIPv4Client returns a client for our own speech servers. They admit callers
+// by IPv4 address, so a connection over IPv6 could only be turned away; connect
+// bounds the time to establish one, the TLS handshake counted separately.
+func NewIPv4Client(connect time.Duration) *http.Client {
+	client := NewClient()
+	shared, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		// A program that replaced the default transport (the call tests do)
+		// makes its own connections, or none.
+		return client
+	}
+	transport := shared.Clone()
+	dialer := &net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp4", addr)
+	}
+	transport.TLSHandshakeTimeout = connect
+	client.Transport = transport
+	return client
+}
+
+// NotConnected reports whether a request failed before a connection existed.
+// For a server that admits callers by address, the likeliest reason is an
+// address missing from its list.
+func NotConnected(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// AllowListHint is added to the error of a connection that was never made.
+const AllowListHint = "no connection, is this machine's IPv4 address on the server's allow-list?"
 
 // Close closes a body the caller is done with: a response, or a file streamed
 // as a request. Its error carries nothing to act on: the reply has been judged

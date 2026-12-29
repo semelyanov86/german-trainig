@@ -34,14 +34,13 @@ type Config struct {
 	OpenRouterAPIKey   string
 	OpenRouterSTTModel string
 
-	// The "custom" engine: any OpenAI-compatible audio/transcriptions endpoint,
-	// described entirely by these fields so that moving to another server or
-	// model needs no code change. See customSpec.
-	CustomSTTURL      string
-	CustomSTTAPIKey   string
-	CustomSTTModel    string
-	CustomSTTLanguage string
-	CustomSTTTimeout  time.Duration
+	// The "custom" engine: our own two recognition servers (see custom.go).
+	CustomSTTURLs     []string // base addresses, without the /api path
+	CustomSTTToken    string
+	CustomSTTLanguage string        // "auto": field not sent
+	CustomSTTTimeout  time.Duration // budget for one recording, every retry included
+	CustomSTTParallel int           // requests at once across all calls; 0: the agreed limit
+	LockDir           string        // where that limit is kept, shared by all calls
 
 	// FallbackEngine answers when the primary engine fails; empty disables the
 	// fallback. FallbackTimeout caps whichever engine serves in that role,
@@ -80,8 +79,7 @@ func New(engine string, cfg Config, logger *log.Logger) Transcriber {
 		// No fallback configured.
 	case !known:
 		// A typo must not quietly send the caller's audio to a provider nobody
-		// chose — the point of the self-hosted engine is that the audio stays on
-		// our own German server.
+		// chose — the point of our own servers is that the audio stays on them.
 		logger.Printf("ERROR unknown STT_FALLBACK_ENGINE %q, fallback disabled", fallbackEngine)
 	case fallback.name == primary.name:
 		// Compared by resolved engine, not by config string: an unset
@@ -92,7 +90,7 @@ func New(engine string, cfg Config, logger *log.Logger) Transcriber {
 		return newFallback(primary, fallback, cfg, logger)
 	}
 	logger.Printf("STT engine: %s", primary.name)
-	return build(primary, logger)
+	return build(primary, cfg, logger)
 }
 
 // newFallback pairs the primary engine with the one that answers when it fails.
@@ -102,12 +100,12 @@ func newFallback(primary, fallback sttSpec, cfg Config, logger *log.Logger) Tran
 	}
 	// The fallback runs after the primary has already spent its budget, so it
 	// never adds retries of its own.
-	fallback.retryOnce = false
+	fallback.asFallback = true
 
 	logger.Printf("STT engine: %s (fallback: %s)", primary.name, fallback.name)
 	return &fallbackTranscriber{
-		primary:      build(primary, logger),
-		fallback:     build(fallback, logger),
+		primary:      build(primary, cfg, logger),
+		fallback:     build(fallback, cfg, logger),
 		primaryName:  primary.name,
 		fallbackName: fallback.name,
 		logger:       logger,
@@ -132,16 +130,13 @@ func specFor(engine string, cfg Config) (sttSpec, bool) {
 	}
 }
 
-// build turns a spec into a Transcriber. Only the custom engine can end up
-// without an endpoint, and that is a config error worth reporting rather than
-// papering over.
-func build(spec sttSpec, logger *log.Logger) Transcriber {
+// build turns a spec into a Transcriber.
+func build(spec sttSpec, cfg Config, logger *log.Logger) Transcriber {
 	if spec.unknown != "" {
 		return misconfigured{reason: "unknown STT_ENGINE " + strings.TrimSpace(spec.unknown)}
 	}
-	if spec.endpoint == "" {
-		logger.Printf("ERROR STT engine %s has no endpoint: CUSTOM_STT_URL is not set", spec.name)
-		return misconfigured{reason: "CUSTOM_STT_URL is not set"}
+	if spec.custom {
+		return newCustomTranscriber(spec, cfg, logger)
 	}
 	return newHTTPTranscriber(spec, logger)
 }

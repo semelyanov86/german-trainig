@@ -42,12 +42,14 @@ type Config struct {
 	StyleTags           string
 	LogUtterances       bool
 
-	// The custom engine (our Higgs server) and the fallback behind it.
+	// The custom engine (our own server) and the fallback behind it.
 	CallID         string // Asterisk uniqueid, names the call's place on the server
 	CustomURL      string
 	CustomToken    string
 	CustomVoice    string
 	CustomLanguage string
+	CustomParallel int    // requests at once across all calls; 0: the agreed limit
+	LockDir        string // where that limit is kept, shared by all calls
 	FallbackEngine string
 }
 

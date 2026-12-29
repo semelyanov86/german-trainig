@@ -134,7 +134,7 @@ var higgsTagPattern = regexp.MustCompile(`<\|[a-z_]+:[a-z_]+\|>`)
 
 func customConfig(t *testing.T, url string) Config {
 	return Config{SessionID: "1", TempDir: t.TempDir(), CallID: "1731940000.42", CustomURL: url + "/",
-		CustomToken: "test-token", CustomVoice: "female", CustomLanguage: "de-DE", StyleTags: "auto"}
+		CustomToken: "test-token", CustomVoice: "female", CustomLanguage: "de-DE", StyleTags: "auto", LockDir: t.TempDir()}
 }
 
 func readAll(t *testing.T, a Audio) (int, int) {
@@ -275,6 +275,7 @@ func (f *fakeSpeaker) speak(context.Context, string) (Audio, error) {
 }
 
 func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
+	fastTimings(t)
 	audio := tone(1.5, 440)
 	// Under the 1s prebuffer: a failure there happens before playback starts.
 	// A failure after it is a reply broken mid-playback, repeated by the caller.
@@ -285,13 +286,13 @@ func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
 		requests int  // speech requests for two replies
 		switched bool // the second reply skipped the service
 	}{
-		{"model broke the reply off twice", func(n int, w http.ResponseWriter) {
-			if n <= 2 {
+		{"model kept breaking the reply off", func(n int, w http.ResponseWriter) {
+			if n <= 3 {
 				_, _ = io.WriteString(w, startLine+audioLine(audio[:3000])+endLine(false, "too_short", 3000))
 				return
 			}
 			wholeReply(audio)(n, w)
-		}, 3, false},
+		}, 4, false},
 		{"rejected tag", func(n int, w http.ResponseWriter) {
 			if n == 1 {
 				w.WriteHeader(400)
@@ -303,17 +304,17 @@ func TestCustomFallbackPerReplyAndPerCall(t *testing.T) {
 		{"engine down", func(n int, w http.ResponseWriter) {
 			w.WriteHeader(503)
 			_, _ = io.WriteString(w, `{"error":{"code":"engine_unavailable"}}`)
-		}, 1, true},
+		}, 3, true},
 		{"nginx page", func(n int, w http.ResponseWriter) {
 			w.WriteHeader(502)
 			_, _ = io.WriteString(w, "<html>Bad Gateway</html>")
-		}, 1, true},
+		}, 3, true},
 		{"samples missing", func(n int, w http.ResponseWriter) {
 			_, _ = io.WriteString(w, startLine+audioLine(short)+endLine(true, "eos", len(short)+10))
-		}, 2, true},
+		}, 3, true},
 		{"no end line", func(n int, w http.ResponseWriter) {
 			_, _ = io.WriteString(w, startLine+audioLine(short))
-		}, 2, true},
+		}, 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &higgsServer{t: t, reply: tc.reply}

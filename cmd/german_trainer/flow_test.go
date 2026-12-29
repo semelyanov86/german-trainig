@@ -37,7 +37,9 @@ func writeWAV(t *testing.T, path string, n int) {
 	_ = binary.Write(&wav, binary.LittleEndian, uint32(36+n*2))
 	wav.WriteString("WAVEfmt ")
 	_ = binary.Write(&wav, binary.LittleEndian, uint32(16))
-	wav.Write(make([]byte, 16))
+	_ = binary.Write(&wav, binary.LittleEndian, []uint16{1, 1}) // PCM, mono
+	_ = binary.Write(&wav, binary.LittleEndian, []uint32{8000, 16000})
+	_ = binary.Write(&wav, binary.LittleEndian, []uint16{2, 16})
 	wav.WriteString("data")
 	_ = binary.Write(&wav, binary.LittleEndian, uint32(n*2))
 	wav.Write(make([]byte, n*2))

@@ -349,11 +349,12 @@ func sttConfig(cfg *config.Config) stt.Config {
 		PolzaSTTModel:      cfg.PolzaSTTModel,
 		OpenRouterAPIKey:   cfg.OpenRouterAPIKey,
 		OpenRouterSTTModel: cfg.OpenRouterSTTModel,
-		CustomSTTURL:       cfg.CustomSTTURL,
-		CustomSTTAPIKey:    cfg.CustomSTTAPIKey,
-		CustomSTTModel:     cfg.CustomSTTModel,
+		CustomSTTURLs:      cfg.CustomSTTURLs,
+		CustomSTTToken:     cfg.CustomSTTToken,
 		CustomSTTLanguage:  cfg.CustomSTTLanguage,
 		CustomSTTTimeout:   cfg.CustomSTTTimeout,
+		CustomSTTParallel:  cfg.CustomSTTMaxParallel,
+		LockDir:            cfg.HistoryDir,
 		FallbackEngine:     cfg.STTFallbackEngine,
 		FallbackTimeout:    cfg.STTFallbackTimeout,
 	}
@@ -390,6 +391,8 @@ func ttsConfig(cfg *config.Config, sess *session.Session, callID string) tts.Con
 		CustomToken:         cfg.CustomTTSToken,
 		CustomVoice:         cfg.CustomTTSVoice,
 		CustomLanguage:      cfg.CustomTTSLanguage,
+		CustomParallel:      cfg.CustomTTSMaxParallel,
+		LockDir:             cfg.HistoryDir,
 		FallbackEngine:      cfg.TTSFallbackEngine,
 	}
 }

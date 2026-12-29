@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -89,5 +91,63 @@ func TestExcerptIsOneBoundedLine(t *testing.T) {
 	long := Excerpt(strings.Repeat("ж", 400), 101)
 	if !strings.HasSuffix(long, "… (truncated)") || !utf8.ValidString(long) || len(long) > 101+len("… (truncated)") {
 		t.Fatalf("%q", long)
+	}
+}
+
+func TestIPv4ClientStaysOnIPv4AndRefusesRedirects(t *testing.T) {
+	client := NewIPv4Client(time.Second)
+	// "localhost" may resolve to ::1 first; the server sees where we came from.
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.RemoteAddr, "[") {
+			t.Errorf("connected from %s", r.RemoteAddr)
+		}
+		if r.URL.Path == "/away" {
+			http.Redirect(w, r, "/", http.StatusTemporaryRedirect)
+		}
+	}))
+	_ = srv.Listener.Close()
+	srv.Listener = l
+	srv.Start()
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get("http://localhost:" + port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Close(resp.Body)
+	if resp, err := client.Get(srv.URL + "/away"); !errors.Is(err, ErrRedirect) {
+		if err == nil {
+			Close(resp.Body)
+		}
+		t.Fatalf("redirect: %v", err)
+	}
+	// An IPv6 address has no IPv4 connection to offer.
+	resp, err = client.Get("http://[::1]:" + port)
+	if err == nil {
+		Close(resp.Body)
+		t.Fatal("connected over IPv6")
+	}
+}
+
+func TestNotConnected(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	resp, err := NewIPv4Client(time.Second).Get("http://" + addr)
+	if err == nil {
+		Close(resp.Body)
+	}
+	if !NotConnected(err) || !NotConnected(StripURL(err)) || NotConnected(io.ErrUnexpectedEOF) || NotConnected(nil) {
+		t.Fatalf("%v", err)
 	}
 }

@@ -8,10 +8,9 @@ import (
 )
 
 // fallbackTranscriber sends the audio to a second engine when the first one
-// fails. The self-hosted endpoint is a single host with a single GPU and no
-// provider-side model chain behind it, so it needs the same kind of safety net
-// the dialog model got after the 2026-08-19 outage — only simpler, because there
-// is nothing to negotiate here: an engine either answered or it did not.
+// fails, the same kind of safety net the dialog model got after the 2026-08-19
+// outage — only simpler, because there is nothing to negotiate here: an engine
+// either answered or it did not.
 type fallbackTranscriber struct {
 	primary      Transcriber
 	fallback     Transcriber

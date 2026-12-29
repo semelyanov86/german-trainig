@@ -158,6 +158,31 @@ func TestCustomTTSSettingsAreSharedWithProfiles(t *testing.T) {
 	}
 }
 
+func TestCustomSTTSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	write(t, path, "CUSTOM_STT_URLS=https://stt1.invalid, https://stt2.invalid,\nCUSTOM_STT_TOKEN=stt-secret\nCUSTOM_TTS_TOKEN=tts-secret\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.CustomSTTURLs, "|") != "https://stt1.invalid|https://stt2.invalid" || cfg.CustomSTTToken != "stt-secret" || cfg.CustomTTSToken != "tts-secret" {
+		t.Fatalf("%+v", cfg)
+	}
+	if cfg.CustomSTTMaxParallel != 4 || cfg.CustomTTSMaxParallel != 2 || cfg.CustomSTTTimeout != 30*time.Second || cfg.CustomSTTLanguage != "de" {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+	write(t, path, "CUSTOM_STT_MAX_PARALLEL=3\nCUSTOM_TTS_MAX_PARALLEL=1\n")
+	if cfg, err = Load(path); err != nil || cfg.CustomSTTMaxParallel != 3 || cfg.CustomTTSMaxParallel != 1 {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+	// Settings of the replaced server are ignored, not an error: production
+	// keeps both sets while the binary is switched over.
+	write(t, path, "CUSTOM_STT_URL=https://old.invalid/transcribe\nCUSTOM_STT_API_KEY=old\nCUSTOM_STT_MODEL=\n")
+	if cfg, err = Load(path); err != nil || len(cfg.CustomSTTURLs) != 0 || cfg.CustomSTTToken != "" {
+		t.Fatalf("%+v %v", cfg, err)
+	}
+}
+
 func TestNumericAndBooleanSettingsAreParsedStrictly(t *testing.T) {
 	for _, tc := range []struct {
 		env, key string
@@ -170,6 +195,8 @@ func TestNumericAndBooleanSettingsAreParsedStrictly(t *testing.T) {
 		{"CLAUDE_MAX_OUTPUT_TOKENS=lots\n", "CLAUDE_MAX_OUTPUT_TOKENS"},
 		{"CLAUDE_MAX_THINKING_TOKENS=99999999999\n", "CLAUDE_MAX_THINKING_TOKENS"},
 		{"CUSTOM_STT_TIMEOUT=30s\n", "CUSTOM_STT_TIMEOUT"},
+		{"CUSTOM_STT_MAX_PARALLEL=0\n", "CUSTOM_STT_MAX_PARALLEL"},
+		{"CUSTOM_TTS_MAX_PARALLEL=two\n", "CUSTOM_TTS_MAX_PARALLEL"},
 		{"STT_FALLBACK_TIMEOUT=9223372036854775807\n", "STT_FALLBACK_TIMEOUT"},
 		{"MAX_RECORD_SECONDS=1\n", "MAX_RECORD_SECONDS"},
 		{"MAX_RECORD_SECONDS=901\n", "MAX_RECORD_SECONDS"},

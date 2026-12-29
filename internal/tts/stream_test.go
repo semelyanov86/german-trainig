@@ -21,7 +21,9 @@ import (
 )
 
 var fast = customTimings{header: 300 * time.Millisecond, idle: 300 * time.Millisecond, total: 5 * time.Second,
-	endGrace: 300 * time.Millisecond, errorBody: 300 * time.Millisecond}
+	endGrace: 300 * time.Millisecond, errorBody: 300 * time.Millisecond,
+	retryPause: 5 * time.Millisecond, retryAfterMax: 3 * time.Second, retryBudget: 3 * time.Second,
+	slotWait: 3 * time.Second, keepalive: time.Minute}
 
 // fastTimings shortens the stream timers of the clients one test creates.
 // Only clients built afterwards, in the test's own goroutine, read the
@@ -112,10 +114,10 @@ func TestStalledAndCorruptStreams(t *testing.T) {
 			_, _ = io.WriteString(w, startLine+audioLine(second[:6000])+startLine+audioLine(second[6000:]))
 		}, "|second start line"},
 		{"unsupported rate", func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, `{"type":"start","encoding":"pcm_s16le","sample_rate":800000,"channels":1}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"start","protocol":1,"encoding":"pcm_s16le","sample_rate":800000,"channels":1}`+"\n")
 		}, "|unsupported sample rate 800000"},
 		{"hostile encoding", func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, `{"type":"start","encoding":"secret text","sample_rate":24000,"channels":1}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"start","protocol":1,"encoding":"secret text","sample_rate":24000,"channels":1}`+"\n")
 		}, "|unsupported audio unknown/1 channels"},
 		{"end without start", func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, endLine(true, "eos", 0))
@@ -640,6 +642,7 @@ func (f *failingSpeaker) speak(context.Context, string) (Audio, error) {
 }
 
 func TestPrimaryAndFallbackVoiceBothFail(t *testing.T) {
+	fastTimings(t)
 	h := &higgsServer{t: t, reply: func(_ int, w http.ResponseWriter) {
 		w.WriteHeader(503)
 		_, _ = io.WriteString(w, `{"error":{"code":"engine_unavailable"}}`)
@@ -664,12 +667,12 @@ func TestPrimaryAndFallbackVoiceBothFail(t *testing.T) {
 
 func FuzzStreamProtocol(f *testing.F) {
 	f.Add([]byte(startLine + audioLine(make([]int16, 300)) + endLine(true, "eos", 300)))
-	f.Add([]byte(`{"type":"start","encoding":"pcm_s16le","sample_rate":48000,"channels":1}` + "\n" + `{"type":"audio","pcm":"AAAA"}` + "\n"))
+	f.Add([]byte(`{"type":"start","protocol":1,"encoding":"pcm_s16le","sample_rate":48000,"channels":1}` + "\n" + `{"type":"audio","pcm":"AAAA"}` + "\n"))
 	f.Add([]byte(`{"type":"end","complete":false,"reason":"<script>"}`))
 	// More than the playback queue holds (120 s), at 8 kHz in one line: the
 	// harness has no listener, so its queue must take the longest reply the
 	// parser accepts.
-	f.Add([]byte(`{"type":"start","encoding":"pcm_s16le","sample_rate":8000,"channels":1}` + "\n" +
+	f.Add([]byte(`{"type":"start","protocol":1,"encoding":"pcm_s16le","sample_rate":8000,"channels":1}` + "\n" +
 		audioLine(make([]int16, customMaxQueued+1)) + endLine(true, "eos", customMaxQueued+1)))
 	f.Fuzz(func(t *testing.T, stream []byte) {
 		a := &liveAudio{ctx: context.Background(), base: t.TempDir() + "/f", cancel: func() {},
