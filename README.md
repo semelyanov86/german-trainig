@@ -17,8 +17,9 @@ profile on extension **777** in the production Ansible dialplan. It allows
 caller utterances up to seven minutes, uses independent model settings, and
 sends a recognized transcript with brief written advice plus the call recording.
 See [conversation profiles](docs/profiles.md) and
-[profile configuration](profiles/psychologist.env.example). Extension 555 keeps
-the existing German tutor behavior.
+[profile configuration](profiles/psychologist.env.example). Extension **333** is
+the same psychologist in German ([`psychologist_de`](profiles/psychologist_de.env.example)).
+Extension 555 keeps the existing German tutor behavior.
 
 - Ubuntu server with Asterisk 13+
 - Go 1.18+

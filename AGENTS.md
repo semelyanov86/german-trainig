@@ -81,6 +81,7 @@ The suite needs no keys, network, Asterisk or provider: every external party is 
 **Prompt files (system prompts):** read at runtime from the paths in `SKILL_FILE` / `SUMMARY_SKILL_FILE`. `task install` deploys the repo's `SKILL.md` and `summary_skill.md` to `/etc/german-trainer/`. Prompt construction lives in the app (no server-side Claude skills / slash commands).
 - `SKILL.md` — German tutor persona (direct, unfiltered B2-C1 conversation partner). All responses in German, max 2-3 sentences, plain text for TTS
 - `summary_skill.md` — Post-call analysis prompt (output in Russian)
+- `psychologist_skill.md` / `psychologist_de_skill.md` — the psychologist persona in Russian (777, profile `psychologist`) and in German (333, profile `psychologist_de`). The two differ only in language: change persona or safety rules in both. In production 333 inherits every engine, model and voice setting of 777. Both share the Russian report prompt `psychologist_summary_skill.md`. See `docs/profiles.md`
 
 **Provider failure handling (`internal/llm/openai_compat.go`).** Two independent layers, both added after the 2026-08-19 outage:
 

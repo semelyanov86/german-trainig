@@ -251,5 +251,29 @@ this read-only command validates settings and prompt availability without
 answering or calling providers. A missing/old binary or incomplete profile
 prevents activation of the new dialplan.
 
+## The same psychologist in German on 333
+
+Profile `psychologist_de` is the psychologist of 777 in German: same persona,
+safety rules, models, male voice, seven-minute utterances, recording and report
+recipient. Only the language, the prompt (`psychologist_de_skill.md`) and the
+spoken lines differ; `profiles/psychologist_de.env.example` lists them and
+`TestGermanPsychologistDiffersOnlyInLanguage` keeps the two examples in step.
+A change of persona or safety rules belongs in both prompts.
+
+- The prompt is written in German rather than translated word for word: Russian
+  swearing and slang do not survive translation. It is not a language lesson, so
+  the caller's German is neither corrected nor praised.
+- The German voice guides (`internal/tts/style.go`) were written for the tutor of
+  555 and mention "your question at the end"; the prompt says that this applies
+  only to a reply that asks one.
+- The report goes to the owner and stays Russian: the German transcript verbatim,
+  then short Russian advice from `psychologist_summary_skill.md`, shared with 777.
+
+In production Ansible derives the profile from
+`vault_german_trainer_psychologist_env` and overrides the lines above
+(`german_trainer_psychologist_de_overrides` in `inventory/group_vars/all/vars.yml`),
+so a new model or voice on 777 reaches 333 as well. `psychologist_de` must be in
+`PROFILE_IDS` of the base `.env`.
+
 Prompt design references: [WHO psychological first aid](https://www.who.int/publications/i/item/9789241548205)
 and [NIMH support in immediate danger](https://www.nimh.nih.gov/health/publications/5-action-steps-to-help-someone-having-thoughts-of-suicide).

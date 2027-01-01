@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -121,6 +122,56 @@ func TestPsychologistConfigurationIsIndependent(t *testing.T) {
 	legacy, err := Load(base)
 	if err != nil || legacy.MaxRecordSeconds != 150 {
 		t.Fatalf("legacy recording limit changed: %v", err)
+	}
+}
+
+// The German psychologist (extension 333) is the Russian one (777) in another
+// language: production derives its settings from those of 777, so the examples
+// may differ in the language, the prompt and the spoken lines only.
+func TestGermanPsychologistDiffersOnlyInLanguage(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, ".env")
+	write(t, base, "PROFILE_IDS=psychologist,psychologist_de\n")
+	load := func(id string) *Config {
+		example, err := os.ReadFile("../../profiles/" + id + ".env.example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, "profiles", id+".env"), string(example))
+		cfg, err := LoadProfile(base, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat("../../" + filepath.Base(cfg.SkillFile)); err != nil {
+			t.Errorf("profile %s: %v", id, err)
+		}
+		return cfg
+	}
+	russian, german := load("psychologist"), load("psychologist_de")
+	if german.Language != "de" || german.STTLanguage != "de" || german.CustomSTTLanguage != "de" || german.CustomTTSLanguage != "de-DE" {
+		t.Fatalf("German psychologist languages: %+v", german.Scenario)
+	}
+	for name, lines := range map[string][2]string{
+		"SKILL_FILE":      {russian.SkillFile, german.SkillFile},
+		"GREETING_NOTICE": {russian.GreetingNotice, german.GreetingNotice},
+		"GREETING_PROMPT": {russian.GreetingPrompt, german.GreetingPrompt},
+		"SILENCE_PROMPT":  {russian.SilencePrompt, german.SilencePrompt},
+		"SILENCE_LINE":    {russian.SilenceLine, german.SilenceLine},
+		"GLITCH_LINE":     {russian.GlitchLine, german.GlitchLine},
+		"OUTAGE_LINE":     {russian.OutageLine, german.OutageLine},
+		"HISTORY_ROLE":    {russian.HistoryRole, german.HistoryRole},
+	} {
+		if lines[1] == "" || lines[0] == lines[1] {
+			t.Errorf("%s is not translated: %q", name, lines[1])
+		}
+	}
+	german.ProfileID, german.Language, german.STTLanguage, german.CustomSTTLanguage = russian.ProfileID, "ru", "ru", "ru"
+	german.SkillFile, german.HistoryRole = russian.SkillFile, russian.HistoryRole
+	german.GreetingNotice, german.GreetingPrompt = russian.GreetingNotice, russian.GreetingPrompt
+	german.SilencePrompt, german.SilenceLine = russian.SilencePrompt, russian.SilenceLine
+	german.GlitchLine, german.OutageLine = russian.GlitchLine, russian.OutageLine
+	if !reflect.DeepEqual(russian, german) {
+		t.Errorf("the profiles differ in more than the language:\n777: %+v\n333: %+v", russian, german)
 	}
 }
 
